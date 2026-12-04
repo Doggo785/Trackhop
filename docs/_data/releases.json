@@ -1,5 +1,25 @@
 [
  {
+  "id": "v2.3.0",
+  "kind": "app",
+  "version": "2.3.0",
+  "date": "2026-12-04",
+  "notes": {
+   "en": "Trackhop 2.3.0. Five new looks, each light and dark: Default, Classic, Satin aluminium, Vinyl and Walnut, with a new icon and opening. See matches, copy the stars of your whole library, and a Blacklist with an AI-music filter. Playlist covers from more services, universal links to 21 services, and many fixes. Desktop and Docker get security fixes too.",
+   "it": "Trackhop 2.3.0. Cinque nuovi stili, ognuno chiaro e scuro: Predefinito, Classic, Alluminio satinato, Vinile e Noce, con nuova icona e nuova apertura. Vedi le corrispondenze, copia le stelle di tutta la libreria e una Blacklist con filtro per la musica IA. Copertine delle playlist da più servizi, link universali verso 21 servizi e molte correzioni. Desktop e Docker ricevono anche correzioni di sicurezza.",
+   "es": "Trackhop 2.3.0. Cinco nuevos estilos, cada uno claro y oscuro: Predeterminado, Classic, Aluminio satinado, Vinilo y Nogal, con nuevo icono y apertura. Ver coincidencias, copiar las estrellas de toda la biblioteca y una lista negra con filtro de música IA. Portadas de listas de más servicios, enlaces universales a 21 servicios y muchas correcciones. Desktop y Docker reciben además correcciones de seguridad.",
+   "pt": "Trackhop 2.3.0. Cinco novos estilos, cada um claro e escuro: Padrão, Classic, Alumínio acetinado, Vinil e Nogueira, com novo ícone e nova abertura. Veja as correspondências, copie as estrelas de toda a biblioteca e use uma lista de bloqueio com filtro de música de IA. Capas de playlists de mais serviços, links universais para 21 serviços e muitas correções. Desktop e Docker também recebem correções de segurança.",
+   "fr": "Trackhop 2.3.0. Cinq nouveaux styles, chacun clair et sombre : Par défaut, Classic, Aluminium satiné, Vinyle et Noyer, avec nouvelle icône et nouvelle ouverture. Voir les correspondances, copier les étoiles de toute la bibliothèque et une liste noire avec filtre de musique IA. Pochettes de playlists de plus de services, liens universels vers 21 services et de nombreuses corrections. Desktop et Docker reçoivent aussi des correctifs de sécurité.",
+   "de": "Trackhop 2.3.0. Fünf neue Designs, jeweils hell und dunkel: Standard, Classic, Satin-Aluminium, Vinyl und Walnuss, mit neuem Symbol und neuem Start. Treffer ansehen, die Sterne der ganzen Bibliothek kopieren und eine Blacklist mit KI-Musik-Filter. Playlist-Cover von mehr Diensten, Universal Links zu 21 Diensten und viele Fehlerbehebungen. Desktop und Docker erhalten außerdem Sicherheitskorrekturen.",
+   "pl": "Trackhop 2.3.0. Pięć nowych motywów, każdy jasny i ciemny: Domyślny, Classic, Satynowe aluminium, Winyl i Orzech, z nową ikoną i nowym otwarciem. Podgląd dopasowań, kopiowanie gwiazdek całej biblioteki i czarna lista z filtrem muzyki AI. Okładki playlist z większej liczby serwisów, uniwersalne linki do 21 serwisów i wiele poprawek. Desktop i Docker dostają też poprawki bezpieczeństwa.",
+   "ru": "Trackhop 2.3.0. Пять новых тем, каждая светлая и тёмная: По умолчанию, Classic, Сатиновый алюминий, Винил и Орех, с новой иконкой и новым запуском. Просмотр совпадений, копирование оценок всей библиотеки и чёрный список с фильтром ИИ-музыки. Обложки плейлистов из большего числа сервисов, универсальные ссылки на 21 сервис и множество исправлений. Desktop и Docker получили также исправления безопасности.",
+   "tr": "Trackhop 2.3.0. Her biri açık ve koyu olan beş yeni görünüm: Varsayılan, Classic, Saten alüminyum, Vinil ve Ceviz; yeni simge ve açılışla. Eşleşmeleri gör, tüm kütüphanenin yıldızlarını kopyala ve yapay zekâ müziği filtreli Kara liste. Daha fazla servisten çalma listesi kapakları, 21 servise evrensel bağlantılar ve birçok düzeltme. Desktop ve Docker için güvenlik düzeltmeleri de var.",
+   "ja": "Trackhop 2.3.0。ライト／ダーク対応の新テーマを5種類追加：デフォルト、クラシック、サテンアルミ、ビニール、ウォルナット。新しいアイコンとオープニングも。一致の確認、ライブラリ全体のスター数のコピー、AI音楽フィルター付きブラックリスト。より多くのサービスからプレイリストのカバーを取得でき、21のサービスへのユニバーサルリンクに対応。多数の修正に加え、Desktop と Docker のセキュリティ修正も。",
+   "ko": "Trackhop 2.3.0. 라이트·다크를 지원하는 새 테마 5종: 기본, 클래식, 새틴 알루미늄, 비닐, 월넛. 새 아이콘과 오프닝도 추가되었습니다. 일치 항목 보기, 전체 라이브러리의 별 복사, AI 음악 필터가 있는 블랙리스트. 더 많은 서비스의 플레이리스트 커버, 21개 서비스로 연결되는 유니버설 링크, 다수의 수정 사항이 포함됩니다. Desktop과 Docker는 보안 수정도 받습니다.",
+   "zh": "Trackhop 2.3.0。五种全新主题，均支持浅色和深色：默认、经典、缎面铝、黑胶和胡桃木，另有新图标和新开场。查看匹配、复制整个音乐库的星标，以及带 AI 音乐过滤的黑名单。支持更多服务的歌单封面，通用链接覆盖 21 个服务，并修复了许多问题。Desktop 和 Docker 还包含安全修复。"
+  }
+ },
+ {
   "id": "server-v2.3.0",
   "kind": "server",
   "version": "2.3.0",
