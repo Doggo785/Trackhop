@@ -32,7 +32,6 @@ import kotlinx.serialization.json.JsonElement
  * changes. The sign-in screen shows the notice first.
  */
 class QobuzBridgeProvider(override val slot: String = "") : MusicProvider, WebAccounts.Connector, StartsOver {
-    override val beta = true
     override val serviceId = SERVICE
     override val displayName = if (BridgePlugin.builtIn) "Qobuz (web)" else "Qobuz (plugin)"
     override val route: MusicProvider.Route? get() = MusicProvider.Route.EASY
@@ -68,7 +67,7 @@ class QobuzBridgeProvider(override val slot: String = "") : MusicProvider, WebAc
     override fun startOver(ctx: Env) { runCatching { call(ctx, "qobuz.reset") }.onFailure { disconnect(ctx) } }
     override suspend fun playlists(ctx: Env): List<Playlist> = io(ctx, "qobuz.playlists") { j ->
         j.arr.mapNotNull { p ->
-            p["id"].str?.let { Playlist(it, p["name"].str ?: "", p["count"]?.long?.toInt() ?: -1, ownedByMe = p["owned"].bool != false, description = p["description"].str.orEmpty()) }
+            p["id"].str?.let { Playlist(it, p["name"].str ?: "", p["count"]?.long?.toInt() ?: -1, ownedByMe = p["owned"].bool != false, description = p["description"].str.orEmpty(), imageUrl = BridgeImages.of(p)) }
         }.logged(ctx, this, "playlists", j.arr.size)
     }
 

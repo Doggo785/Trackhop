@@ -150,3 +150,37 @@ class ChangingPlaylistsTest {
         org.junit.Assert.assertFalse(ChangingPlaylists.madeBySpotify("My road trip"))
     }
 }
+
+class RenewsItselfTest {
+    private fun job(src: String?, name: String, mirror: Boolean = true, follows: Boolean = false, archive: Boolean = false) = com.xlollx.songport.model.SyncJob(
+        id = "j", name = "n", source = com.xlollx.songport.model.PlaylistRef("spotify", src, name),
+        target = com.xlollx.songport.model.PlaylistRef("tidal", "t", "t"), mirrorRemovals = mirror, followsChanges = follows, archive = archive,
+    )
+
+    @Test fun spotifyMadeByIdOrNameRenews() {
+        assertTrue(ChangingPlaylists.renewsItself("spotify", "37i9dQZF1E39abc", "Blend"))
+        assertTrue(ChangingPlaylists.renewsItself("spotify", "x", "daylist • calm tuesday"))
+        org.junit.Assert.assertFalse(ChangingPlaylists.renewsItself("spotify", "abc123", "Road trip"))
+    }
+
+    /** On by itself only for what Spotify makes and the charts: a "Chill Mix" of one's own on a server is only offered the switch. */
+    @Test fun turnedOnByItselfOnlyForSpotifyMadeAndCharts() {
+        assertTrue(ChangingPlaylists.autoFollows("spotify", "37i9dQZF1E39abc"))
+        assertTrue(ChangingPlaylists.autoFollows("spotify", "x", owner = "spotify"))
+        assertTrue(ChangingPlaylists.autoFollows("charts", "global"))
+        assertTrue(ChangingPlaylists.autoFollows("releases", "new"))
+        org.junit.Assert.assertFalse(ChangingPlaylists.autoFollows("subsonic", "pl-7"))
+        org.junit.Assert.assertFalse(ChangingPlaylists.autoFollows("spotify", "abc123"))
+        // The name still brings the offer.
+        val mine = job("pl-7", "Chill Mix").copy(source = com.xlollx.songport.model.PlaylistRef("subsonic", "pl-7", "Chill Mix"))
+        assertTrue(ChangingPlaylists.offerFollows(mine, "subsonic"))
+    }
+
+    @Test fun offeredOnlyWhenMirroringWithoutFollowing() {
+        assertTrue(ChangingPlaylists.offerFollows(job("37i9dQZF1E39abc", "Blend"), "spotify"))
+        org.junit.Assert.assertFalse(ChangingPlaylists.offerFollows(job("37i9dQZF1E39abc", "Blend", follows = true), "spotify"))
+        org.junit.Assert.assertFalse(ChangingPlaylists.offerFollows(job("37i9dQZF1E39abc", "Blend", mirror = false), "spotify"))
+        org.junit.Assert.assertFalse(ChangingPlaylists.offerFollows(job("37i9dQZF1E39abc", "Blend", archive = true), "spotify"))
+        org.junit.Assert.assertFalse(ChangingPlaylists.offerFollows(job("abc", "Road trip"), "spotify"))
+    }
+}

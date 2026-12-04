@@ -1,22 +1,89 @@
 # Which Trackhop? Versions, plugins and community
 
+## 2.3 (upcoming)
+
+*Not released yet. This list is a draft and may change before 2.3 is out.*
+
+### Syncing
+
+- **Match by file path** on your own server: a song is found by its file path where the server reports real paths, and by file name alone where its folders differ.
+- **Coordinate with my server** takes an optional second address (home and away), and Trackhop tries both.
+- **Network that comes and goes:** a sync keeps retrying a DNS failure for about 30 seconds, and a network change ends the wait early. Scheduled syncs that missed their time run once when you are back online.
+- **"Library changed" and Rebuild:** if a library scan empties part of a playlist on your server, Trackhop says the library changed and offers Rebuild.
+- **Full metadata:** ISRC, album and length are filled in for tracks that lack them, and MusicBrainz ids for songs not found.
+- **Safety copy of the destination:** before a big sync, Tools › Backup keeps a copy of the destination playlists. Restoring it only adds missing songs back.
+- **Blacklist:** block artists and songs, and blacklist a song or artist straight from a preview's track lists.
+- **"Only this version":** pick the clean or the explicit version for a sync.
+- **Labels:** connectors marked **Preview** (beta before) or **Experimental** (alpha before). Deezer web, Qobuz and LiveOne are stable now.
+
+### New connectors
+
+- **Jamendo**, with your own Jamendo app: playlists and favourites ([guide](jamendo-key)).
+- **Audius**, through its official API with your own free key: playlists and favourites, read and write ([guide](audius)).
+- **Funkwhale** (preview), through its Subsonic API ([guide](self-hosted-playlist-sync#funkwhale)).
+- **iBroadcast** (preview), playlists read and written ([guide](ibroadcast)).
+- **Libre.fm** (preview): loved tracks as a source, and love tracks on it as a target ([guide](libre-fm)).
+- **Maloja** (preview): your scrobbles as a source ([guide](maloja)).
+- **KKBOX**: a public playlist or chart from its link, with your own free Open API key ([guide](kkbox)).
+- **osu! and Beat Saber** (preview), as a source and as a target ([guide](games)).
+- **Tunefind**: the songs of a show, season, episode, film or game from its link ([guide](tunefind)).
+- **Synology Audio Station** (experimental): playlists read and written ([guide](synology-audio-station)).
+- **Audiomack** on the web, sign-in on its own page (Experimental).
+- **Spotify Charts** as a source (full app and Desktop/Docker only).
+- **Amazon:** choose the Amazon store in Trackhop before you sign in. The dropdown starts on your phone's country.
+
+### Missing songs
+
+- **Save the list to a folder:** on Desktop and Docker, Tools › Missing on my server › Also save to a folder keeps the list up to date for Lidarr or an importer. The app can do the same with a folder on your phone or in a synced folder.
+- **Send to my Trackhop server:** with Coordinate with my server on, the app sends its missing list to your server.
+- **Lidarr list and Simple CSV** (`artist,title,album,length`) as export formats.
+
+See [Missing on my server](missing-on-my-server).
+
+### Desktop and Docker
+
+- **App logs on your own server:** opt-in upload of the redacted app log, kept with a retention limit.
+- **Start from scratch:** in Settings, or with `trackhop reset` and the API. The Android app has it too.
+- **Synology:** Trackhop warns before it writes to a Synology server.
+
+### Widgets and automations
+
+- Tapping a widget opens that sync's own card. A running sync shows a live progress bar, and the last run shows as a relative time.
+- Run a multi-sync by name in an automation, with a `GROUP_FINISHED` event and totals. Each multi-sync can have its own launcher shortcut.
+
+See [Automation](automation).
+
+### Universal link
+
+- The universal link and **Search on** cover 21 services, including SoundCloud, Qobuz, Bandcamp, Audiomack, Audius, Pandora and Jamendo. The most used come first, the rest sit behind **More services**.
+
+### Multi-sync
+
+- The multi-sync editor has an **All main** shortcut that links every main sync with all the others.
+
+### Updates
+
+- **The GitHub APK updates itself:** a new release shows its notes and installs with one tap, after Trackhop checks the file's SHA-256 against the release and its signature against the installed app. Android asks once to allow it. If you turn on *Install updates by itself* (Settings › About, off by default), Android 12 and newer install releases that have been out for 3 days on Wi-Fi while charging, while Trackhop is closed and never during a sync. F-Droid, Obtainium, IzzyOnDroid and the stores keep updating their own copies.
+
 Trackhop comes in two kinds of builds for phones, with the same code and the same look. What changes
 is which services they can reach, and how.
 
 | | GitHub and F-Droid | Stores: Google Play, Huawei AppGallery |
 |---|---|---|
 | Spotify, YouTube Music, Apple Music, Amazon Music, Deezer, SoundCloud through their web players | **built in**: sign in and go | through the optional Trackhop Bridge plugin |
-| Spotify, YouTube Music, Apple Music, TIDAL through their official APIs | yes | yes |
-| Deezer through its official API (only with an app id you already have: Deezer no longer creates new ones) | yes | yes |
-| Navidrome/Subsonic, Koel, Jellyfin, Emby, Plex, Last.fm, ListenBrainz, files | yes | yes |
+| Spotify, YouTube Music, Apple Music, TIDAL, iBroadcast through their official APIs | yes | yes |
+| Deezer through its official API (only with an app id you already have: Trackhop has none of its own and Deezer no longer creates new ones) | only with your own app id | only with your own app id |
+| Navidrome/Subsonic, Koel, Funkwhale, Jellyfin, Emby, Plex, Last.fm, ListenBrainz, files | yes | yes |
+| Navidrome/Subsonic, Koel, Synology Audio Station (experimental), Jellyfin, Emby, Plex, Last.fm, ListenBrainz, files | yes | yes |
 | SoundCloud public links | yes | through the plugin |
 | LiveOne, Anghami, Qobuz (web player), NetEase Cloud Music, QQ Music and JioSaavn links, TikTok | yes | through the plugin |
 | Gaana: quick sign-in (alpha) and public links | yes | through the plugin |
+| Audiomack: sign-in on its own page (alpha, unofficial: Audiomack has no public API) | yes | through the plugin |
 | Browse setlist.fm without a key (Discover › Setlists) | yes | through an optional connector plugin |
 | Concerts in Italy: Vivaticket's and TicketOne's dates (unofficial; Discover › Concerts) | yes | through an optional connector plugin |
 | Gemini Nano (AI on the phone, no key) | GitHub: yes · F-Droid: no (no Google libraries there) | Play: yes · AppGallery: no |
 | Ads | none | none |
-| Updates | F-Droid, Obtainium or the GitHub release page | the store |
+| Updates | GitHub APK: installs its own updates with one tap, or by itself if you turn it on · F-Droid and Obtainium: by those apps | the store |
 
 Huawei phones: [AppGallery](https://appgallery.huawei.com/app/C119677919). Samsung phones: Google Play, GitHub or F-Droid (the Galaxy
 Store takes Android apps from companies only).

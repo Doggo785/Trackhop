@@ -63,6 +63,10 @@ internal fun Web.settingsPage(r: Web.Req) {
                 Theme.set(env, r.form["theme"].orEmpty())
                 return redirect(r.ex, "/settings")
             }
+            "style" -> {
+                Look.set(env, r.form["style"].orEmpty().ifEmpty { Look.style(env) }, r.form["texture"] == "on", r.form["fill"] == "on")
+                return redirect(r.ex, "/settings")
+            }
             "home" -> {
                 HomeSide.set(env, r.form["side"].orEmpty(), r.rawForm.filter { it.first == "card" }.map { it.second })
                 return redirect(r.ex, "/settings?ok=${q("Saved.")}")
@@ -71,6 +75,10 @@ internal fun Web.settingsPage(r: Web.Req) {
                 if (!seesUpdates()) return send(r.ex, 403, page("Settings", NOT_ALLOWED))
                 Updates.setEnabled(r.form["check"] == "on")
                 return redirect(r.ex, "/settings?ok=${q("Saved.")}#updates")
+            }
+            "isrc" -> {
+                env.store.updateSettings { it.copy(isrcLookup = r.form["isrc"] == "on") }
+                return redirect(r.ex, "/settings?ok=${q("Saved.")}#isrc")
             }
             "ticketmaster" -> {
                 saveTicketmasterKey(r.form)
@@ -104,6 +112,15 @@ internal fun Web.settingsPage(r: Web.Req) {
         body.append("""<label class="check"><input type="radio" name="theme" value="$key"${if (key == theme) " checked" else ""}> ${h(label)}</label>""")
     }
     body.append("""<p class="muted">Kept for ${if (account != null) "your account" else "this ${if (edition == Html.Edition.DESKTOP) "computer" else "server"}"}, on every browser.</p><p><button>Save</button></p></form>""")
+    val style = Look.style(env)
+    body.append("""<form method="post" action="/settings" class="card" id="style"><input type="hidden" name="action" value="style"><h3>Style</h3>
+<p class="muted">The look of every page. Each style has a light and a dark version, set by the choice above.</p>""")
+    Look.STYLES.forEach { (key, label) ->
+        body.append("""<label class="check"><input type="radio" name="style" value="$key"${if (key == style) " checked" else ""}> ${h(label)}</label>""")
+    }
+    body.append("""<label class="check"><input type="checkbox" name="texture" value="on"${if (Look.texture(env)) " checked" else ""}> <span>Material texture <span class="muted">(brushed metal, grooves, wood grain; flat colours when off)</span></span></label>
+<label class="check"><input type="checkbox" name="fill" value="on"${if (Look.fill(env)) " checked" else ""}> <span>Fill cards with the sync's colour <span class="muted">(otherwise the colour is an accent)</span></span></label>
+<p><button>Save</button></p></form>""")
     val place = HomeSide.place(env)
     val cards = HomeSide.cards(env)
     body.append("""<form method="post" action="/settings" class="card"><input type="hidden" name="action" value="home"><h3>Home page</h3>
@@ -116,10 +133,16 @@ internal fun Web.settingsPage(r: Web.Req) {
         body.append("""<label class="check"><input type="checkbox" name="card" value="$key"${if (key in cards) " checked" else ""}> ${h(label)}</label>""")
     }
     body.append("""<p><button>Save</button></p></form>""")
+    // The metadata of every sync (IsrcOracle): the app's own setting and texts.
+    body.append("""<form method="post" action="/settings" class="card" id="isrc"><input type="hidden" name="action" value="isrc"><h3>${h(env.text("settings_isrc"))}</h3>
+<label class="check"><input type="checkbox" name="isrc"${if (env.store.data.settings.isrcLookup) " checked" else ""}> ${h(env.text("settings_isrc_summary"))}</label>
+<p class="muted">${h(env.text("settings_isrc_desc"))}</p><p><button>Save</button></p></form>""")
     // Saved schedules (SchedulesWeb.kt): a timing kept once for many syncs.
     env.store.data.settings.savedSchedules.size.let { n ->
         body.append("""<div class="card"><h3><a href="/settings/schedules">Schedules</a></h3><p class="muted">A timing kept once, with a name, for many syncs: change it and they all follow. ${if (n == 0) "None saved." else "$n saved."}</p></div>""")
     }
+    // Artists and songs never added anywhere (BlocklistWeb.kt).
+    body.append(blocklistCard())
     if (env.may(Permissions.API)) {
         val n = Notify.channels(env).count { it.enabled }
         body.append("""<div class="card"><h3><a href="/settings/notifications">Notifications</a></h3><p class="muted">Telegram, ntfy, Gotify, Discord, Slack, Matrix, Pushover or Apprise, when a sync changes something, fails or waits for you. ${if (n == 0) "None set up." else "$n ${if (n == 1) "channel" else "channels"} on."}</p></div>""")
@@ -136,6 +159,7 @@ internal fun Web.settingsPage(r: Web.Req) {
             if (edition == Html.Edition.DESKTOP) "the computer's language" else "<code>SONGPORT_LOCALE</code>"
         }.</p></div>""",
     )
+    if (edition == Html.Edition.DESKTOP && mayReset()) body.append(resetCard())
     send(r.ex, 200, page("Settings", body.toString()))
 }
 

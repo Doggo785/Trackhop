@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
@@ -82,6 +83,12 @@ fun NotificationBell(onOpen: (String) -> Unit) {
     val entries by history.entries.collectAsState()
     val available by UpdateState.available.collectAsState()
     val scope = rememberCoroutineScope()
+    // The season's greeting (25 Dec, 1 Jan: that day and the next), only here in the bell, once.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        com.xlollx.songport.notify.Greetings.post(history) { k ->
+            ctx.getString(if (k == com.xlollx.songport.notify.Greetings.Kind.HOLIDAYS) R.string.greeting_holidays else R.string.greeting_new_year)
+        }
+    }
     // As the arrow did: the update looked up each time the app comes to the front.
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
         val check = scope.launch { AppUpdates.check(ctx) }
@@ -211,7 +218,7 @@ private fun UpdateRow(a: UpdateState.Available) {
             )
         }
         FilledTonalButton(onClick = { AppUpdates.open(ctx) }) {
-            Text(stringResource(if (a.versionName != null) R.string.bell_update_download else R.string.bell_update_update))
+            Text(stringResource(if (a.versionName != null && !AppUpdates.selfInstall) R.string.bell_update_download else R.string.bell_update_update))
         }
     }
 }
@@ -231,6 +238,7 @@ private fun iconOf(kind: String): ImageVector = when (kind) {
     "failed" -> Icons.Filled.Error
     "review" -> Icons.Filled.RateReview
     "unplayable" -> Icons.Filled.MusicOff
+    "wanted" -> Icons.Filled.Checklist
     "alerts" -> Icons.Filled.Person
     "concert" -> Icons.Filled.Event
     "record" -> Icons.Filled.Album

@@ -242,7 +242,7 @@ object Mcp {
                 SYNC.copy(required = false, description = "Only what this sync misses (its name or id)."),
                 SERVICE.copy(required = false, description = "Only tracks of syncs from or to this service (its id, e.g. spotify or jellyfin)."),
                 Param("since", "string", "Only entries first seen since: 24h, 7d, 2w or a date like 2026-11-01.", required = false),
-                Param("format", "string", "json (default), csv, m3u, text or lidarr (Lidarr's Custom List: artists with a MusicBrainz id).", required = false),
+                Param("format", "string", "json (default), csv, simple (artist,title,album,length in seconds), m3u, text or lidarr (Lidarr's Custom List: artists with a MusicBrainz id, by ISRC or by exact name).", required = false),
                 Param("albums", "boolean", "Grouped by album.", required = false),
                 Param("everywhere", "boolean", "The tracks not found by every sync, on any service, not only the user's own server.", required = false),
                 Param("on", "string", "Only the tracks missing on this target service (its id, e.g. spotify or tidal).", required = false),
@@ -282,7 +282,7 @@ object Mcp {
         },
         Tool("get_stats", "Read the numbers", "What the syncs did: tracks moved, time saved, busiest route, biggest playlist, top artists.", emptyList(), readOnly = true) { Call("stats") },
         Tool("get_settings", "Read the settings", "The settings Trackhop's page offers.", emptyList(), readOnly = true) { Call("settings") },
-        Tool("change_setting", "Change a setting", "Changes one setting: theme (system, light, dark), backupSchedule (manual, daily, weekly), backupFolder, updatesCheck (true, false).",
+        Tool("change_setting", "Change a setting", "Changes one setting: theme (system, light, dark), backupSchedule (manual, daily, weekly), backupFolder, wantedFolder (a folder of the server where the missing-on-my-server list is kept up to date; empty stops it), wantedFolderFormats (csv, m3u, text, json, lidarr, split by commas), wantedFolderPerSync (true, false), gamesFolder (a folder of the server for the osu! and Beat Saber playlists; empty stops it), updatesCheck (true, false).",
             listOf(Param("key", "string", "The setting's name."), Param("value", "string", "Its new value.")), readOnly = false) { a ->
             Call("settings", listOf("set", a.text("key"), a.text("value")))
         },

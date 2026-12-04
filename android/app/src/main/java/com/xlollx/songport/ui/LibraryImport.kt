@@ -83,7 +83,7 @@ object LibraryImport {
         class Picking(val token: Long, val name: String, val library: ItunesLibrary) : State
         class Adding(val name: String) : State
         /** Done: what was added ([single] when it was one list, to send on to a service). */
-        class Done(val added: List<Pair<String, Int>>, val single: Playlist?, val error: String?, val leftOut: Int = 0) : State
+        class Done(val added: List<Pair<String, Int>>, val single: Playlist?, val error: String?, val leftOut: ItunesLibrary.LeftOut = ItunesLibrary.LeftOut()) : State
     }
 
     val state = MutableStateFlow<State>(State.Idle)
@@ -118,7 +118,7 @@ object LibraryImport {
         job?.cancel()
         state.value = State.Reading(name, 0, total, library = false)
         job = scope.launch {
-            var leftOut = 0
+            var leftOut = ItunesLibrary.LeftOut()
             val added = try {
                 val input = app.contentResolver.openInputStream(uri) ?: error(app.getString(R.string.library_cannot_open))
                 input.use { s ->
@@ -171,18 +171,22 @@ object LibraryImport {
         state.value = State.Idle
     }
 
-    fun pick(ctx: Context, p: State.Picking, picked: List<ItunesLibrary.Playlist>, whole: Boolean) {
+    fun pick(ctx: Context, p: State.Picking, picked: List<ItunesLibrary.Playlist>, whole: Boolean, filters: List<QueuedFilter> = emptyList()) {
         val app = ctx.applicationContext
         state.value = State.Adding(p.name)
-        job = scope.launch { add(app, p.name, p.library, picked, whole) }
+        job = scope.launch { add(app, p.name, p.library, picked, whole, filters) }
     }
 
-    private fun add(ctx: Context, fileName: String, lib: ItunesLibrary, picked: List<ItunesLibrary.Playlist>, whole: Boolean) {
+    private fun add(ctx: Context, fileName: String, lib: ItunesLibrary, picked: List<ItunesLibrary.Playlist>, whole: Boolean, filters: List<QueuedFilter> = emptyList()) {
         val added = ArrayList<Pair<String, Int>>()
         val error = runCatching {
             for (p in picked) {
                 val tracks = lib.tracksOf(p).takeIf { it.isNotEmpty() } ?: continue
                 added += LocalFilesProvider.importTracks(ctx, p.name, tracks) to tracks.size
+            }
+            for (q in filters) {
+                val tracks = lib.filter(q.filter).takeIf { it.isNotEmpty() } ?: continue
+                added += LocalFilesProvider.importTracks(ctx, q.name, tracks) to tracks.size
             }
             if (whole) lib.asOneList().takeIf { it.isNotEmpty() }?.let {
                 val base = fileName.substringBeforeLast('.').ifBlank { "Library" }
@@ -191,10 +195,28 @@ object LibraryImport {
         }.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
         imported.value++
         val single = added.singleOrNull()?.takeIf { error == null && picked.isEmpty() }?.let { (id, n) -> Playlist(id, id, n) }
-        state.value = State.Done(added, single, error, lib.leftOut)
+        state.value = State.Done(added, single, error, lib.leftOutWhy)
     }
 
     fun clear() { state.value = State.Idle }
+
+    /** What an import of a library left out, and why (#103): "3 entries left out…: internet radio: 2, podcasts: 1"; null for none. */
+    fun leftOutText(ctx: Context, l: ItunesLibrary.LeftOut): String? {
+        if (l.total == 0) return null
+        val parts = l.parts.joinToString(", ") { (why, n) ->
+            ctx.getString(
+                when (why) {
+                    ItunesLibrary.Why.RADIO -> R.string.library_left_radio
+                    ItunesLibrary.Why.CLOUD -> R.string.library_left_cloud
+                    ItunesLibrary.Why.PODCASTS -> R.string.library_left_podcasts
+                    ItunesLibrary.Why.VIDEOS -> R.string.library_left_videos
+                    ItunesLibrary.Why.MEMOS -> R.string.library_left_memos
+                },
+                n,
+            )
+        }
+        return ctx.getString(R.string.library_left_out, l.total, parts)
+    }
 }
 
 /**
@@ -224,7 +246,7 @@ fun LibraryImportHost(snackbar: SnackbarHostState, onSendTo: (id: String, name: 
                 s.error != null -> ctx.getString(R.string.library_partial, names, s.error)
                 s.single != null -> ctx.getString(R.string.csv_imported, s.single.trackCount)
                 else -> ctx.resources.getQuantityString(R.plurals.library_added, s.added.size, s.added.size, names)
-            }.let { if (s.leftOut > 0 && s.error == null) it + "\n" + ctx.getString(R.string.library_left_out, s.leftOut) else it }
+            }.let { t -> LibraryImport.leftOutText(ctx, s.leftOut)?.takeIf { s.error == null }?.let { t + "\n" + it } ?: t }
             scope.launch {
                 val single = s.single
                 val res = snackbar.showSnackbar(
@@ -279,7 +301,9 @@ private fun PickDialog(p: LibraryImport.State.Picking) {
     var query by rememberSaveable(p.token) { mutableStateOf("") }
     val ticked = tickedText.split(',').mapNotNull { it.toIntOrNull() }.toSet()
     fun set(i: Int, on: Boolean) { tickedText = (if (on) ticked + i else ticked - i).sorted().joinToString(",") }
-    val count = ticked.size + if (whole) 1 else 0
+    var queueText by rememberSaveable(p.token) { mutableStateOf("") }
+    val queue = remember(queueText) { QueuedFilter.decodeAll(queueText) }
+    val count = ticked.size + queue.size + if (whole) 1 else 0
 
     // The rows to show: folder headings, then the smart ones, then "all at once".
     data class Row(val heading: String? = null, val index: Int = -1, val isWhole: Boolean = false)
@@ -298,9 +322,9 @@ private fun PickDialog(p: LibraryImport.State.Picking) {
 
     Dialog(onDismissRequest = { LibraryImport.clear() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize().testTag("library-pick")) {
-            Scaffold(
+            ThemedScaffold(
                 topBar = {
-                    TopAppBar(
+                    ThemedTopAppBar(
                         title = { Text(stringResource(R.string.library_title)) },
                         navigationIcon = { IconButton(onClick = { LibraryImport.clear() }) { Icon(Icons.Filled.Close, stringResource(android.R.string.cancel)) } },
                     )
@@ -308,7 +332,7 @@ private fun PickDialog(p: LibraryImport.State.Picking) {
                 bottomBar = {
                     Surface(tonalElevation = 2.dp) {
                         Button(
-                            onClick = { LibraryImport.pick(ctx, p, ticked.sorted().map { choices[it] }, whole) },
+                            onClick = { LibraryImport.pick(ctx, p, ticked.sorted().map { choices[it] }, whole, queue) },
                             enabled = count > 0,
                             modifier = Modifier.fillMaxWidth().padding(16.dp),
                         ) { Text(pluralStringResource(R.plurals.library_import, count, count)) }
@@ -344,6 +368,13 @@ private fun PickDialog(p: LibraryImport.State.Picking) {
                                 CheckRow(r.index in ticked, pl.name, if (pl.kind == ItunesLibrary.Kind.SMART) stringResource(R.string.library_smart_songs, songs) else songs) { set(r.index, it) }
                             }
                         }
+                    }
+                    item(key = "filters") {
+                        LibraryFilterCard(
+                            token = p.token, lib = lib, queue = queue,
+                            onAdd = { queueText = QueuedFilter.encodeAll(queue + it) },
+                            onRemove = { i -> queueText = QueuedFilter.encodeAll(queue.filterIndexed { j, _ -> j != i }) },
+                        )
                     }
                 }
             }

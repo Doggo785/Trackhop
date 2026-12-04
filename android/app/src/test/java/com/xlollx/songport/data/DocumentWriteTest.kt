@@ -58,4 +58,9 @@ class DocumentWriteTest {
         assertTrue(BackupExport.needsCopy("spotify-Gym-2026-11-17.csv", inFolder, "spotify-Gym-2026-11-17.csv"))
         assertFalse("the others are not copied again", BackupExport.needsCopy("spotify-Gym-2026-11-16.csv", inFolder, "spotify-Gym-2026-11-17.csv"))
     }
+
+    @Test fun aFileChosenAgainIsCutToTheNewText() {
+        // "w" alone may leave the end of a longer old file (last week's backup) after the new text.
+        assertEquals("wt", DocumentWrite.MODE)
+    }
 }

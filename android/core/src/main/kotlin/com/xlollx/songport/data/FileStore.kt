@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit
 @Serializable
 data class Settings(
     val notifyOnSync: Boolean = true,
+    /** "N new songs missing on <server>" after a scheduled run grows the Missing on my server list (needs [notifyOnSync] too). */
+    val notifyWanted: Boolean = true,
     /** Strumenti per chi sviluppa o segnala: log delle connessioni, rapporto tecnico, cattura traffico. */
     val developerOptions: Boolean = false,
     /** Commands from automation apps (Tasker, MacroDroid…) and the end-of-sync event: off until turned on. */
@@ -59,6 +61,30 @@ data class Settings(
     val onboardingDone: Boolean = false,
     /** Cartella (URI ad albero del selettore di sistema) dove copiare i backup; vuoto = nessuna. */
     val backupFolder: String = "",
+    /**
+     * "Missing on my server" saved to a folder after every sync (sync/WantedFolder): the folder (the
+     * system picker's tree URI on the phone, a path on the server); blank = off.
+     */
+    val wantedFolder: String = "",
+    /** Where the game connectors (osu!, Beat Saber) write the playlists they are the target of (the phone's picker tree URI, a path on the server); blank = none. */
+    val gamesFolder: String = "",
+    /** The Clone Hero / YARG songs folder, read only (the phone's picker tree URI, a path on the server); blank = none. */
+    val cloneHeroFolder: String = "",
+    /** The formats written there: [com.xlollx.songport.sync.Wanted.Format] names, lower case, comma separated. */
+    val wantedFolderFormats: String = "csv",
+    /** Also one file per sync (each sync's own list), besides the whole list. */
+    val wantedFolderPerSync: Boolean = false,
+    /** Phone: after each sync to a personal server, also send its own missing list to the Trackhop server ("Coordinate with my server" on). */
+    val wantedSendToServer: Boolean = false,
+    /** Phone: after a failed sync, send the app's log to the Trackhop server ("Coordinate with my server" on); the Log's button sends it on demand. */
+    val logsToServer: Boolean = false,
+    /** Server: how many days the logs the phones sent are kept (sync/DeviceLogs). */
+    val deviceLogDays: Int = 14,
+    /**
+     * How many copies of each service are kept from before a big sync (sync/DestinationCopies): the
+     * service's playlists and library saved before a run that changes much of it. 0: no copies.
+     */
+    val destinationCopies: Int = com.xlollx.songport.sync.DestinationCopies.DEFAULT_KEEP,
     /** Ogni quanto copiare i backup nella cartella; MANUAL = solo a richiesta. */
     val backupSchedule: com.xlollx.songport.model.Schedule = com.xlollx.songport.model.Schedule.MANUAL,
     /** How imported M3U, PLS and text files read "A - B - C" names: a PlaylistFiles.NameLayout name (#49). */
@@ -81,6 +107,14 @@ data class Settings(
     val themeMode: String = "SYSTEM",
     /** Material You: the phone's own colours instead of the brand palette (Android 12+). */
     val dynamicColor: Boolean = false,
+    /** The look beside light/dark: "default" (the brand theme) or a named style ("classic"). A style wins over [dynamicColor]. */
+    val themeStyle: String = "default",
+    /** The style's material (brushed metal, grooves, wood grain) drawn; off: its flat colours only. */
+    val themeTexture: Boolean = true,
+    /** The style the home-screen widgets' colours follow, when not the app's ([themeStyle]): chosen in the style's "Apply to" dialog. */
+    val widgetStyle: String? = null,
+    /** A sync's colour washes its whole card; null: the style's own way (Default fills, the others wear it as an accent). */
+    val themeFillCards: Boolean? = null,
     /** How coloured sync cards wear their colour (CardAccent key) unless a sync chooses its own. */
     val cardAccent: String = "classic",
     /** How the last runs show under a card's figures (RunHistoryStyle key). */
@@ -157,6 +191,14 @@ data class Settings(
     val concertCity: String = "",
     /** Settings › Notifications › Concerts: which ticket and date alerts are wanted (sync/ConcertAlerts). */
     val concertAlerts: com.xlollx.songport.sync.ConcertAlerts.Kinds = com.xlollx.songport.sync.ConcertAlerts.Kinds(),
+    /** Settings › Blocklist: artists and songs never added anywhere (sync/Blocklist); empty = off. */
+    val blocklist: List<com.xlollx.songport.sync.Blocklist.Entry> = emptyList(),
+    /** "Skip known AI artists" (sync/AiArtists): the switch (off by default), the artists the user said are not AI (by AiArtists.key), and when the list was last downloaded. */
+    val skipAiArtists: Boolean = false,
+    val aiNotAi: List<String> = emptyList(),
+    val aiListAt: Long = 0,
+    /** The warning that writing to Synology Audio Station is experimental, confirmed once in the sync editor. */
+    val synologyWriteAck: Boolean = false,
 )
 
 /** Unita' di quota consumate in un giorno (chiave = data nel fuso del servizio). */
@@ -169,6 +211,8 @@ data class StoreData(
     val jobs: List<SyncJob> = emptyList(),
     /** Ultimi report, dal piu' recente. */
     val reports: List<SyncReport> = emptyList(),
+    /** Tracks added by finished runs that fell off [reports] (kept to [FileStore.MAX_REPORTS]): "Tracks moved" never goes down. */
+    val droppedAdded: Int = 0,
     /** Cache abbinamenti: "srcProvider:trackId>dstProvider" -> id brano sulla destinazione. */
     val matchCache: Map<String, String> = emptyMap(),
     /**
@@ -214,6 +258,8 @@ data class StoreData(
     val wanted: Map<String, WantedMark> = emptyMap(),
     /** When that list was first worked out (0 = never yet): what it held then is not news for the webhook. */
     val wantedSince: Long = 0,
+    /** Entries other devices sent to this list (the phone's own "missing", POST /api/v1/wanted/import); see [com.xlollx.songport.sync.Wanted.importFrom]. */
+    val wantedImports: List<WantedImport> = emptyList(),
     /**
      * The review's choices (ignored, matched by hand, kept), with when each was made, by the match
      * caches' key: what is shared with the user's own server (sync/ReviewDecisions), the newest one winning.
@@ -245,6 +291,18 @@ data class StoreData(
     /** The user's syncs: [jobs] without the one-off transfers ([SyncJob.oneOff]), which never show or run as syncs. */
     val syncs: List<SyncJob> get() = jobs.filterNot { it.oneOff }
 }
+
+/** One track another device (origin "app": the phone) says it misses on its server; the newest send of an origin replaces its older one. */
+@Serializable
+data class WantedImport(
+    val origin: String,
+    val title: String,
+    val artists: List<String> = emptyList(),
+    val album: String = "",
+    val durationMs: Long = 0,
+    val isrc: String? = null,
+    val at: Long = 0,
+)
 
 /**
  * One entry of the "Missing on my server" list as this device remembers it: when it first showed up,
@@ -289,7 +347,7 @@ data class RemovalConfirmation(val trackIds: Set<String>, val at: Long)
  * Stato persistente dell'app: un unico file JSON (piccolo), esposto come StateFlow alla UI.
  * Le scritture sono serializzate su un thread dedicato e atomiche (tmp + rename).
  */
-open class FileStore(dir: File) {
+open class FileStore(val dir: File) {
     private val file = File(dir, "store.json")
 
     /**
@@ -299,6 +357,13 @@ open class FileStore(dir: File) {
      * every sync; the copy is what a restore by hand starts from.
      */
     var damagedCopy: File? = null
+        private set
+
+    /**
+     * Set when the saved state could be read only leniently ([lenient]): written by a newer version
+     * (an option this one does not know), its file kept aside as it was. Null otherwise.
+     */
+    var readLenientlyCopy: File? = null
         private set
 
     /** Why the last write of the state failed (a full disk, a folder that went away); null once one succeeds. */
@@ -376,11 +441,22 @@ open class FileStore(dir: File) {
 
     private fun load(): StoreData {
         if (!file.exists()) return StoreData()
+        var text: String? = null
         return try {
-            val text = file.readText()
+            text = file.readText()
             // Radio and Shazam syncs from before their connectors are brought to them (sync/RadioConnectors).
             com.xlollx.songport.sync.RadioConnectors.normalized(com.xlollx.songport.sync.Schedules.normalized(null, com.xlollx.songport.sync.Labels.normalized(json.decodeFromString<StoreData>(text)))).also { keepGoodCopy(text) }
         } catch (e: Exception) {
+            // Fallback, after the usual read: a newer version's state (the person went back a version)
+            // read with what this one does not know left at its defaults, rather than an empty start.
+            // The file as it was is kept aside first, never written over.
+            val lenientRead = text?.let { t -> runCatching { com.xlollx.songport.sync.RadioConnectors.normalized(com.xlollx.songport.sync.Schedules.normalized(null, com.xlollx.songport.sync.Labels.normalized(lenient.decodeFromString<StoreData>(t)))) }.getOrNull() }
+            val aside = lenientRead?.let { runCatching { File(file.parentFile, "$NEWER_PREFIX${System.currentTimeMillis()}").also { file.copyTo(it, overwrite = true) } }.getOrNull() }
+            if (lenientRead != null && aside != null) {
+                readLenientlyCopy = aside
+                file.parentFile?.listFiles { f -> f.name.startsWith(NEWER_PREFIX) }?.sortedByDescending { it.name }?.drop(MAX_DAMAGED)?.forEach { it.delete() }
+                return lenientRead
+            }
             // The last good copy is kept as it is from here on, until the person decides.
             if (goodCopy.exists()) runCatching { goodCopyOffer.createNewFile() }
             // Not readable: kept aside before anything is written over it, then an empty start.
@@ -565,10 +641,16 @@ open class FileStore(dir: File) {
 
     /** Aggiunge il report o, se un provvisorio con lo stesso id esiste gia', lo sostituisce al suo posto. */
     fun addReport(report: SyncReport) = update { d ->
-        val reports = if (d.reports.any { it.id == report.id }) d.reports.map { if (it.id == report.id) report else it }
-            else (listOf(report) + d.reports).take(MAX_REPORTS)
+        val replaced = d.reports.any { it.id == report.id }
+        // A skipped run right after another skipped run of the same sync takes its place: a day of
+        // hourly "unchanged" runs never pushes the runs that listed something out of the history.
+        val before = if (!replaced && report.skipped) d.reports.firstOrNull { it.jobId == report.jobId }?.takeIf { it.skipped }
+            ?.let { prev -> d.reports.filter { it.id != prev.id } } ?: d.reports else d.reports
+        val all = if (replaced) d.reports.map { if (it.id == report.id) report else it } else listOf(report) + before
+        val reports = if (replaced) all else all.take(MAX_REPORTS)
         d.copy(
             reports = reports,
+            droppedAdded = d.droppedAdded + all.drop(reports.size).filter { !it.partial }.sumOf { it.added },
             jobs = d.jobs.map { if (it.id == report.jobId) it.copy(lastRunEpoch = report.startedEpoch, lastReportId = report.id) else it },
         )
     }
@@ -686,6 +768,20 @@ open class FileStore(dir: File) {
         update { d -> d.copy(missCache = d.missCache - keys) }
     }
 
+    /**
+     * "Search again the N not found" (#103): the songs [job]'s last finished run did not find are
+     * searched afresh on its next run, instead of waiting a month. Returns how many.
+     */
+    fun forgetLastMisses(job: com.xlollx.songport.model.SyncJob): Int {
+        val ids = lastNotFound(job)
+        forgetMisses(job, ids)
+        return ids.size
+    }
+
+    /** The source ids of the songs [job]'s last finished run did not find (a run skipped as unchanged looked at none). */
+    fun lastNotFound(job: com.xlollx.songport.model.SyncJob): List<String> =
+        data.reports.filter { it.jobId == job.id && !it.partial && !it.skipped }.maxByOrNull { it.startedEpoch }?.unmatchedTracks?.map { it.id }.orEmpty()
+
     fun putMisses(keys: Collection<String>) {
         if (keys.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -777,9 +873,24 @@ open class FileStore(dir: File) {
     }
 
     companion object {
+        /**
+         * The report whose lists stand for [job]: its last one ([SyncJob.lastReportId]), or, when that
+         * run was skipped ([SyncReport.skipped]: unchanged, or written by another device), the last one
+         * before it that was not. Null when there is none.
+         */
+        fun listedReport(d: StoreData, job: com.xlollx.songport.model.SyncJob): SyncReport? {
+            val last = job.lastReportId?.let { id -> d.reports.firstOrNull { it.id == id } } ?: return null
+            if (!last.skipped) return last
+            return d.reports.firstOrNull { it.jobId == job.id && !it.partial && !it.skipped && it.startedEpoch <= last.startedEpoch }
+        }
+
         const val MAX_REPORTS = 200
         /** The name an unreadable store.json is kept under, followed by when it was found. */
         const val DAMAGED_PREFIX = "store.json.damaged-"
+        /** The state as a newer version wrote it, kept aside when this one read it leniently. */
+        const val NEWER_PREFIX = "store.json.newer-"
+        /** The usual reading, and values this version does not know (a newer one's option) taken as their default. */
+        private val lenient = kotlinx.serialization.json.Json(json) { coerceInputValues = true }
         const val GOOD_COPY = "store.json.bak"
         const val BEFORE_RESTORE = "store.json.before-restore"
         /** How often at most the last good copy is renewed after a save (a start always renews it). */

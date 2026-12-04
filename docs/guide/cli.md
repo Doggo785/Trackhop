@@ -8,7 +8,7 @@ description: Make, run and review playlist syncs, edit playlists and files, and 
 
 Trackhop Desktop and the Docker server come with a command line, `trackhop`: start syncs, see how
 they went, list playlists, add and remove tracks, from a terminal, a script, a cron job or Windows'
-Task Scheduler. It talks to the Trackhop that is running: on the same computer, or inside the same
+Task Scheduler ([ready-made scripts](api-recipes)). It talks to the Trackhop that is running: on the same computer, or inside the same
 container, it needs nothing set up.
 
 ```
@@ -23,15 +23,21 @@ trackhop add spotify "Focus" "Bonobo - Kerala" https://music.youtube.com/watch?v
 | Where Trackhop runs | The command |
 |---|---|
 | Docker | `docker exec trackhop trackhop …` (the container's name, then the command) |
-| Windows, installed with Scoop | `trackhop …` |
-| Windows, installer (.msi) | `"%LOCALAPPDATA%\Trackhop\trackhop-cli.exe" …` |
-| Windows, portable (.zip) | `trackhop-cli.exe` in the `Trackhop` folder |
-| macOS | `/Applications/Trackhop.app/Contents/MacOS/trackhop-cli …` |
-| Linux, .deb | `/opt/trackhop/bin/trackhop-cli …` |
-| Linux, .tar.gz | `Trackhop/bin/trackhop-cli` where you unpacked it |
+| Windows, Scoop | `trackhop …` |
+| Windows, Chocolatey | `trackhop …` |
+| Windows, Microsoft Store | `trackhop …` (an app alias; *Settings › Apps › Advanced app settings › App execution aliases* can turn it off) |
+| Windows, installer (.msi) | `trackhop-cli …` after choosing **Use trackhop-cli in terminals** in Trackhop's tray menu; otherwise `"%LOCALAPPDATA%\Trackhop\trackhop-cli.exe" …` |
+| Windows, portable (.zip) | `trackhop-cli.exe` in the `Trackhop` folder (the same tray menu entry puts it on the PATH) |
+| macOS, Homebrew | `trackhop …` |
+| macOS, .dmg | `/Applications/Trackhop.app/Contents/MacOS/trackhop-cli …` |
+| Linux, .deb | `trackhop …` (also `trackhop-cli`; both in `/usr/bin`) |
+| Linux, AUR | `trackhop …` or `trackhop-cli …` |
+| Linux, snap | `trackhop.cli …` (the snap's own command; `snap alias trackhop.cli trackhop-cli` makes it `trackhop-cli`) |
+| Linux, Flatpak | `flatpak run --command=trackhop-cli io.github.xlollx.Trackhop …` (add `alias trackhop='flatpak run --command=trackhop-cli io.github.xlollx.Trackhop'` to `~/.bashrc` to type `trackhop`) |
+| Linux, .tar.gz | `Trackhop/bin/trackhop-cli` where you unpacked it; `sudo ln -s "$PWD/Trackhop/bin/trackhop-cli" /usr/local/bin/trackhop` puts it on the PATH |
 
-On Windows the program itself is `Trackhop.exe`, so the command is `trackhop-cli`. To type just
-`trackhop`, add an alias: in PowerShell, `Set-Alias trackhop "$env:LOCALAPPDATA\Trackhop\trackhop-cli.exe"`
+On Windows the program itself is `Trackhop.exe`, so with the installer or the portable version the command is
+`trackhop-cli`. To type just `trackhop`, add an alias: in PowerShell, `Set-Alias trackhop "$env:LOCALAPPDATA\Trackhop\trackhop-cli.exe"`
 in your profile; in bash, `alias trackhop=/opt/trackhop/bin/trackhop-cli` in `~/.bashrc`.
 
 Trackhop has to be running: Desktop next to the clock, or the container. The command finds it
@@ -50,7 +56,7 @@ Without it, the admin's.
 |---|---|
 | `trackhop syncs` (or `trackhop list`) | Every sync: its route, schedule, label and tags, last run and result, next run. `--tag genre=metal` lists only the syncs with that tag (`--tag genre`: that key, whatever its value; given twice, both are wanted), `--label Gym` those wearing a label, `--favorite` the starred ones. |
 | `trackhop show <sync>` | One sync, with its last runs. |
-| `trackhop run <sync>…` | Starts these syncs. `--wait` waits until they end and prints the result; `--anyway` runs one that stopped because its destination looked much smaller than before (you say the smaller one is right); `--confirm-removals` makes the removals a run held back, this once (see them first with `trackhop preview <sync>`; a scheduled run never makes them). |
+| `trackhop run <sync>…` | Starts these syncs. `--wait` waits until they end and prints the result; `--anyway` runs one that stopped because its destination looked much smaller than before (you say the smaller one is right); `--confirm-removals` makes the removals a run held back, this once (see them first with `trackhop preview <sync>`; a scheduled run never makes them); `--retry-not-found` searches again the tracks the last run did not find (a track not found is otherwise not searched again for a month: use it after your server rescanned its library). |
 | `trackhop run --all` | Starts every sync that is turned on (with `--wait` too). |
 | `trackhop run --tag genre=metal` | Starts a group: the syncs with that tag that are turned on (with `--wait` too). `--label Gym` and `--favorite` choose the group the same way. |
 | `trackhop new <service> <playlist> <service> [<playlist>]` | Makes a sync from a playlist (or a link to a public one) to a playlist; without the second playlist, a new one is made at the first run. Options below. |
@@ -78,7 +84,10 @@ the source changes by itself, a daylist); `--color teal` or `--color '#12A594'` 
 `--untag genre` takes one off); `--favorite` stars the sync (`edit … --unfavorite` takes the star off);
 `--two-way` also makes the reverse sync (marked ↔) between two existing playlists of yours, so what
 you add on either side reaches the other, and `--two-way-removals` lets removals travel too
-(`edit … --one-way` deletes the reverse sync, `--no-two-way-removals` keeps the pair adding only).
+(`edit … --one-way` deletes the reverse sync, `--no-two-way-removals` keeps the pair adding only);
+`--copy-ratings` copies the stars of an iTunes library's playlist file to a server that takes them
+(`--no-copy-ratings`), and `--copy-computed-ratings` also the stars iTunes derived from the album for
+songs you never rated (shown hollow there; `--no-copy-computed-ratings`).
 
 ```
 trackhop new spotify "Discover Weekly" ytm --name "Discover Weekly" --schedule weekly --days mon --at 08:00 --changes archive
@@ -128,7 +137,7 @@ this server or the same sync on both, and the app's reach here: see
 | `trackhop plex sounds-like "<song>"`, `plex adventure "<from>" "<to>"`, `plex users`, `plex copy "<playlist>" --to <user>` | Plex: songs that sound like one, a sonic adventure from one song to another (both need a Plex Pass server that analysed its music), the users the server is shared with, and a playlist copied into one's library. `--service plex@2` picks another Plex account. |
 | `trackhop mbtags [<service>]` | The songs on your Navidrome, Jellyfin, Emby or Plex server without MusicBrainz tags (with them a sync finds the exact recording). Nothing is changed; `<service>` can be left out when only one such server is connected. |
 | `trackhop releases <service> <playlist> [--days 7\|30\|90] [--upcoming]` | The new albums, EPs and singles of a playlist's artists (Deezer and MusicBrainz, no account), with the date and a link: released in the last 30 days, or `--days 7` / `90`; `--upcoming` adds what is announced. A first search takes about a second per artist. |
-| `trackhop wanted [--format json\|csv\|m3u\|text\|lidarr] [--albums] [--all] [--sync S] [--service S] [--since 7d]` | The tracks of your playlists missing on your own server (Navidrome, Jellyfin, Emby, Plex, Lyrion, Mopidy), each once, with the syncs that miss them. `--format` prints it as a file (`> list.csv`), `lidarr` as Lidarr's Custom List; `--albums` groups by album, `--all` shows the ticked ones too; `--sync`, `--service` and `--since` (`24h`, `7d`, `2026-11-01`) narrow it. `--everywhere` lists the tracks not found by all your syncs, on any service (`--missing-on spotify`: only those missing there); `--save-as NAME` saves the list as a new File playlist. |
+| `trackhop wanted [--format json\|csv\|simple\|m3u\|text\|lidarr] [--albums] [--all] [--sync S] [--service S] [--since 7d]` | The tracks of your playlists missing on your own server (Navidrome, Jellyfin, Emby, Plex, Lyrion, Mopidy), each once, with the syncs that miss them. `--format` prints it as a file (`> list.csv`), `lidarr` as Lidarr's Custom List; `--albums` groups by album, `--all` shows the ticked ones too; `--sync`, `--service` and `--since` (`24h`, `7d`, `2026-11-01`) narrow it. `--everywhere` lists the tracks not found by all your syncs, on any service (`--missing-on spotify`: only those missing there); `--save-as NAME` saves the list as a new File playlist. |
 | `trackhop setlists <service> <playlist>` | The latest setlist.fm setlists of a playlist's artists (date, venue, city, number of songs, link); `--json` adds the songs (encores, tapes, covers) and each setlist's tracks, ready to add to a playlist. Asked only now, cached a week. Needs a setlist.fm key: Settings › setlist.fm key, or `SETLISTFM_API_KEY`. |
 | `trackhop concerts <service> <playlist> [--country IT]` | The upcoming concerts of a playlist's artists in a country (date, city, venue, link), from Ticketmaster and MusicBrainz; the artists without dates are named (`--json` for their search links). Asked only now, cached a day. Ticketmaster needs a key: Settings › Ticketmaster key, or `TICKETMASTER_API_KEY`. |
 | `trackhop records <service> <playlist> [--currency EUR]` | The records (CD, vinyl, cassette) of a playlist's artists from Discogs, and their official site, shop and Bandcamp from MusicBrainz (`--json` for the shop searches too). With the server's Discogs token (Settings › Discogs token), the copies for sale and the lowest price. Plain links; Discogs kept six hours, the links a week. |
@@ -164,6 +173,7 @@ shows); a `<playlist>` its name or id.
 | `trackhop patterns try <line>` | Reads a line or a path from a file with your patterns (or with `--pattern P`, repeated): what is the artist, the album, the title. Saves nothing. |
 | `trackhop backup` | Backs up every playlist now (`--wait` to wait for the end). |
 | `trackhop config [<file>]` | Your whole set-up as one file, as Backup & restore makes it; to the screen without `<file>`. |
+| `trackhop reset --yes` | Start from scratch: deletes everything Trackhop keeps on this computer (syncs, history, settings, sign-ins, files, log) and stops it. Without `--yes` it only explains; `--backup <file>` saves the set-up first. From this computer only. [Details](desktop#start-from-scratch) |
 | `trackhop config import <file>` | Brings a set-up back in: syncs with the same id are replaced, the others added. `--dry-run` only says what the file holds. |
 
 **Notifications**
@@ -186,7 +196,7 @@ shows); a `<playlist>` its name or id.
 |---|---|
 | `trackhop status` | Version, syncs, what is running. |
 | `trackhop stats` | Your numbers: tracks moved, time saved, busiest route, top artists. |
-| `trackhop settings`, `settings set <key> <value>` | The settings: `theme` (`system`, `light`, `dark`), `backupSchedule` (`manual`, `daily`, `weekly`), `backupFolder`, `updatesCheck`. |
+| `trackhop settings`, `settings set <key> <value>` | The settings: `theme` (`system`, `light`, `dark`), `backupSchedule` (`manual`, `daily`, `weekly`), `backupFolder`, `wantedFolder`, `wantedFolderFormats` (`csv,simple_csv,m3u,text,json,lidarr`), `wantedFolderPerSync`, `updatesCheck`. |
 | `trackhop tasks`, `trackhop task <id>` | The background tasks (backups, duplicates) and one of them. |
 | `trackhop log` | The server's last log lines (`--lines N`); the admin's only on a shared server. |
 | `trackhop diagnostics` | A report for asking for help: version, system, services, syncs, the last runs and the log, without secrets. `--since 24h` (or `90m`, `7d`, `2w`), `--names` keeps the names of syncs, playlists and tracks, `--out <file>` saves it. The admin's. |

@@ -132,7 +132,7 @@ fun StatsScreen(data: StoreData, onClose: () -> Unit) {
     ScreenBackHandler(onClose)
     // Services, not connectors: two Spotify accounts are one service.
     val services = remember {
-        Providers.connectors().filter { it.requiresAuth && it.isConnected(ctx) }.map { FileStore.family(it.id) }.distinct().size
+        Connections.connected(com.xlollx.songport.platform.AndroidEnv.of(ctx), Providers.connectors().filter { it.requiresAuth }).map { FileStore.family(it.id) }.distinct().size
     }
     val summary = remember(data.syncs, data.reports) { UsageStats.compute(data, System.currentTimeMillis(), ZoneId.systemDefault()) }
     val text = remember(summary, services) { StatsText(ctx, summary, services) }
@@ -145,9 +145,9 @@ fun StatsScreen(data: StoreData, onClose: () -> Unit) {
         bitmaps = withContext(Dispatchers.Default) { Cards.Format.entries.associateWith { Cards.stats(ctx, card, it) } }
     }
 
-    Scaffold(
+    ThemedScaffold(
         topBar = {
-            TopAppBar(
+            ThemedTopAppBar(
                 title = { Text(stringResource(R.string.stats_title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
             )

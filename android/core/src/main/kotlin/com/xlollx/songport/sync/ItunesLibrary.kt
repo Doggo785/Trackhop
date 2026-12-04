@@ -16,13 +16,46 @@ class ItunesLibrary private constructor(
     /** Every playlist of the file, in its order, folders and the library's own lists included. */
     val playlists: List<Playlist>,
     /**
-     * Entries of the file that are not songs of the person's own files and were left out: internet radio,
-     * songs only in the cloud, podcasts, videos (Track Type other than "File"). 0 for other formats.
+     * Entries of the file that are not songs of the person's own files and were left out, by why:
+     * internet radio, songs only in the cloud, podcasts, videos, voice memos (Track Type other than "File", or a voice memo). None for other formats.
      */
-    val leftOut: Int = 0,
+    val leftOutWhy: LeftOut = LeftOut(),
 ) {
-    /** A song of the file; [rating] and [albumRating] in stars (0 = none, 1..5), set by hand in iTunes. */
-    class Info(val title: String, val artist: String, val album: String, val durationMs: Long, val rating: Int = 0, val albumRating: Int = 0)
+    /** How many entries were left out ([leftOutWhy]). */
+    val leftOut: Int get() = leftOutWhy.total
+
+    /** What an import left out of a library, by why (#103): said when the import ends. */
+    data class LeftOut(val radio: Int = 0, val cloud: Int = 0, val podcasts: Int = 0, val videos: Int = 0, val memos: Int = 0) {
+        val total: Int get() = radio + cloud + podcasts + videos + memos
+
+        /** Each reason with its count, the ones with none left out. */
+        val parts: List<Pair<Why, Int>> get() = listOf(Why.RADIO to radio, Why.CLOUD to cloud, Why.PODCASTS to podcasts, Why.VIDEOS to videos, Why.MEMOS to memos).filter { it.second > 0 }
+
+        /** In English, as Desktop and Docker say it; null when nothing was left out. */
+        fun text(): String? = if (total == 0) null else
+            (if (total == 1) "1 entry was left out, as it is not a song in your files: " else "$total entries were left out, as they are not songs in your files: ") +
+                parts.joinToString(", ") { (why, n) -> "${why.english}: $n" } + "."
+
+        internal fun plus(why: Why): LeftOut = when (why) {
+            Why.RADIO -> copy(radio = radio + 1)
+            Why.CLOUD -> copy(cloud = cloud + 1)
+            Why.PODCASTS -> copy(podcasts = podcasts + 1)
+            Why.VIDEOS -> copy(videos = videos + 1)
+            Why.MEMOS -> copy(memos = memos + 1)
+        }
+    }
+
+    enum class Why(val english: String) { RADIO("internet radio"), CLOUD("only in the cloud"), PODCASTS("podcasts"), VIDEOS("videos"), MEMOS("voice memos") }
+
+    /**
+     * A song of the file; [rating] and [albumRating] in stars (0 = none, 1..5), set by hand in iTunes;
+     * [location] where its file is (a `file://` address), for matching by path (#103); [computedRating]
+     * the stars iTunes derived for a song nobody rated (#80, see [Track.computedRating]).
+     */
+    class Info(val title: String, val artist: String, val album: String, val durationMs: Long, val rating: Int = 0, val albumRating: Int = 0, val location: String? = null, val computedRating: Int = 0,
+        /** What the filters of [LibraryFilter] look at (#92); empty or 0 when the file does not say. [addedDay] is days since 1970-01-01. */
+        val genre: String = "", val year: Int = 0, val playCount: Int = 0, val addedDay: Int = 0, val composer: String = "", val bpm: Int = 0,
+    )
 
     enum class Kind {
         /** A playlist made by the person. */
@@ -71,8 +104,24 @@ class ItunesLibrary private constructor(
     fun asOneList(): List<Track> =
         choices.singleOrNull()?.takeIf { !isLibrary && it.size > 0 }?.let(::tracksOf) ?: tracks.values.map(::track)
 
+    /** The songs that pass [f] (#92), in the file's order; [today] is the day "added in the last months" counts back from. */
+    fun filter(f: LibraryFilter, today: Int = LibraryFilter.today()): List<Track> = f.apply(tracks.values, today).map(::track)
+
+    /** What [filter] would give, without making the tracks: how many songs, and up to [examples] of them as "Artist – Title" (the live count of the filter card). */
+    fun preview(f: LibraryFilter, examples: Int = 3, today: Int = LibraryFilter.today()): Pair<Int, List<String>> =
+        f.apply(tracks.values, today).let { hit -> hit.size to hit.take(examples).map { if (it.artist.isEmpty()) it.title else "${it.artist} – ${it.title}" } }
+
+    /** The genres of the file with how many songs each has, the biggest first (the chips of the filter card). */
+    fun genres(): List<Pair<String, Int>> =
+        tracks.values.filter { it.genre.isNotEmpty() }.groupBy { it.genre.lowercase() }.values
+            .map { it.groupingBy { i -> i.genre }.eachCount().maxByOrNull { e -> e.value }!!.key to it.size }
+            .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first.lowercase() })
+
+    /** The earliest and latest year in the file, or null when no song has one (the hint of the year fields). */
+    fun years(): IntRange? = tracks.values.map { it.year }.filter { it > 0 }.let { if (it.isEmpty()) null else it.min()..it.max() }
+
     private fun track(i: Info) = CsvCodec.withStableId(
-        Track(id = "", title = i.title, artists = CsvCodec.splitArtists(i.artist), album = i.album, durationMs = i.durationMs, rating = i.rating, albumRating = i.albumRating),
+        Track(id = "", title = i.title, artists = CsvCodec.splitArtists(i.artist), album = i.album, durationMs = i.durationMs, rating = i.rating, albumRating = i.albumRating, path = i.location, computedRating = i.computedRating),
     )
 
     companion object {
@@ -86,7 +135,7 @@ class ItunesLibrary private constructor(
         }
 
         /** A library read from another program's file ([RekordboxXml]): the same songs and playlists to pick from. */
-        internal fun of(tracks: LinkedHashMap<Int, Info>, playlists: List<Playlist>): ItunesLibrary = ItunesLibrary(tracks, playlists)
+        internal fun of(tracks: LinkedHashMap<Int, Info>, playlists: List<Playlist>, leftOut: LeftOut = LeftOut()): ItunesLibrary = ItunesLibrary(tracks, playlists, leftOut)
 
         /**
          * Reads [reader] to the end. [progress] gets the characters read so far, about every MB;
@@ -116,7 +165,7 @@ class ItunesLibrary private constructor(
 
     private class Builder : PlistEvents.Sink {
         private val tracks = LinkedHashMap<Int, Info>()
-        private var leftOut = 0
+        private var leftOut = LeftOut()
         private class Raw(var key: String, val name: String, val kind: Kind, val parent: String?, val ids: IntArray)
         private val raws = ArrayList<Raw>()
 
@@ -172,28 +221,50 @@ class ItunesLibrary private constructor(
             val id = f["Track ID"]?.trim()?.toIntOrNull() ?: return
             val name = f["Name"]?.trim().orEmpty()
             if (name.isEmpty()) return
-            if (!isSong(f)) { leftOut++; return }
+            skipped(f)?.let { leftOut = leftOut.plus(it); return }
+            val rating = stars(f["Rating"], f["Rating Computed"] == "true")
+            val albumRating = stars(f["Album Rating"], f["Album Rating Computed"] == "true")
             tracks[id] = Info(
                 title = name,
                 artist = (f["Artist"] ?: f["Album Artist"]).orEmpty().trim(),
                 album = f["Album"].orEmpty().trim(),
                 durationMs = f["Total Time"]?.trim()?.toLongOrNull() ?: 0,
-                rating = stars(f["Rating"], f["Rating Computed"] == "true"),
-                albumRating = stars(f["Album Rating"], f["Album Rating Computed"] == "true"),
+                rating = rating,
+                albumRating = albumRating,
+                location = f["Location"]?.trim()?.takeIf { it.startsWith("file:", ignoreCase = true) },
+                // Unrated by hand: the stars iTunes shows hollow (from the album), else the album's own (#80).
+                computedRating = if (rating > 0) 0 else stars(f["Rating"]).takeIf { it > 0 && f["Rating Computed"] == "true" } ?: albumRating,
+                genre = f["Genre"].orEmpty().trim().intern(),
+                year = f["Year"]?.trim()?.toIntOrNull()?.takeIf { it in 1..9999 } ?: 0,
+                playCount = f["Play Count"]?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                addedDay = LibraryFilter.dayOf(f["Date Added"]),
+                composer = f["Composer"].orEmpty().trim(),
+                bpm = f["BPM"]?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
             )
         }
 
         /**
-         * Only Track Type "File" is a song of the person's own files. Radio ("URL"), cloud-only ("Remote"),
-         * podcasts and videos are left out. Old libraries have no Track Type: they count as songs unless
-         * their Location is something else than a file:// address.
+         * Why an entry is left out, null for a song of the person's own files: only Track Type "File" is
+         * one. Radio ("URL"), cloud-only ("Remote"), podcasts and videos are left out. Old libraries have
+         * no Track Type: they count as songs unless their Location is something else than a file:// address.
          */
-        private fun isSong(f: Map<String, String>): Boolean {
-            if (f["Podcast"] == "true" || f["Movie"] == "true" || f["TV Show"] == "true" || f["Has Video"] == "true") return false
+        private fun skipped(f: Map<String, String>): Why? {
+            if (f["Podcast"] == "true") return Why.PODCASTS
+            if (f["Movie"] == "true" || f["TV Show"] == "true" || f["Music Video"] == "true" || f["Has Video"] == "true") return Why.VIDEOS
+            // iPhone voice memos synced into the library: Kind or Genre "Voice Memo", nothing looser (a real song is never dropped).
+            if (f["Kind"]?.trim().equals("Voice Memo", ignoreCase = true) || f["Genre"]?.trim().equals("Voice Memo", ignoreCase = true)) return Why.MEMOS
             val type = f["Track Type"]?.trim()
-            if (type != null) return type.equals("File", ignoreCase = true)
-            val loc = f["Location"]?.trim()
-            return loc == null || loc.startsWith("file:", ignoreCase = true)
+            if (type != null) return when {
+                type.equals("File", ignoreCase = true) -> null
+                type.equals("URL", ignoreCase = true) -> Why.RADIO
+                else -> Why.CLOUD
+            }
+            val loc = f["Location"]?.trim() ?: return null
+            return when {
+                loc.startsWith("file:", ignoreCase = true) -> null
+                loc.startsWith("http:", ignoreCase = true) || loc.startsWith("https:", ignoreCase = true) -> Why.RADIO
+                else -> Why.CLOUD
+            }
         }
 
         private fun addPlaylist(f: Map<String, String>) {

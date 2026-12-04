@@ -69,7 +69,11 @@ class AmazonBridgeProvider(override val slot: String = "") : MusicProvider {
             installUrl?.let { ctx.android.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             return
         }
-        BridgePlugin.startLogin(ctx, LOGIN_ACTION)
+        // The store chosen before sign-in; an older Bridge ignores the extra. Nothing chosen (a sign-in
+        // again after a restart, not through the connect dialog): no extra, so the sign-in screen
+        // starts where the account's last session worked, else on the device's country.
+        BridgePlugin.startLogin(ctx, LOGIN_ACTION, extras = loginExtras(AmazonSites.chosen))
+        AmazonSites.chosen = null
     }
 
     override suspend fun completeAuth(ctx: Env, params: Map<String, String>, verifier: String) { /* the Bridge completes the login itself */ }
@@ -77,7 +81,7 @@ class AmazonBridgeProvider(override val slot: String = "") : MusicProvider {
     override fun disconnect(ctx: Env) { runCatching { call(ctx, "amazon.disconnect") } }
 
     override suspend fun playlists(ctx: Env): List<Playlist> = io(ctx, "amazon.playlists") { j ->
-        j.arr.mapNotNull { p -> Playlist(p["id"].str ?: return@mapNotNull null, p["name"].str ?: "", p["count"]?.long?.toInt() ?: -1) }.logged(ctx, this, "playlists", j.arr.size)
+        j.arr.mapNotNull { p -> Playlist(p["id"].str ?: return@mapNotNull null, p["name"].str ?: "", p["count"]?.long?.toInt() ?: -1, imageUrl = BridgeImages.of(p)) }.logged(ctx, this, "playlists", j.arr.size)
     } + listOfNotNull(purchased(ctx))
 
     /**
@@ -239,6 +243,9 @@ class AmazonBridgeProvider(override val slot: String = "") : MusicProvider {
     }
 
     companion object {
+        /** The sign-in's extras: the store [chosen] in the connect dialog, none when nothing was chosen. */
+        fun loginExtras(chosen: String?): Map<String, String> = chosen?.let { mapOf(SITE_EXTRA to it) } ?: emptyMap()
+
         /**
          * What [track] is looked for as on its way to [targetId]: an album in the saved albums, an
          * artist in the followed artists (where there are some, [library]); null: songs.
@@ -275,6 +282,8 @@ class AmazonBridgeProvider(override val slot: String = "") : MusicProvider {
         }
 
         const val SERVICE = "amazon"
+        /** The sign-in's optional extra: the Amazon site (a key of [AmazonSites.SITES]). */
+        const val SITE_EXTRA = "site"
         const val LOGIN_ACTION = "com.xlollx.songport.ytmbridge.AMAZON_LOGIN"
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CardDefaults
@@ -74,7 +75,7 @@ import kotlinx.coroutines.withContext
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun FilesScreen(onClose: () -> Unit, onSendTo: (id: String, name: String) -> Unit = { _, _ -> }) {
+fun FilesScreen(onClose: () -> Unit, onSendTo: (id: String, name: String) -> Unit = { _, _ -> }, onSyncStarted: () -> Unit = onClose) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -87,6 +88,9 @@ fun FilesScreen(onClose: () -> Unit, onSendTo: (id: String, name: String) -> Uni
     var confirmDelete by remember { mutableStateOf(false) }
     var folderFormat by remember { mutableStateOf<LocalFilesProvider.Export?>(null) }
     var choosingFolderFormat by remember { mutableStateOf(false) }
+    // "Copy stars for the whole library" (#102): open across a rotation, as every dialog.
+    var starsOpen by rememberSaveable { mutableStateOf(false) }
+    if (starsOpen) LibraryStarsDialog(onDismiss = { starsOpen = false }, onStarted = { starsOpen = false; onSyncStarted() })
     LaunchedEffect(version) {
         lists = withContext(Dispatchers.IO) { LocalFilesProvider.entries(ctx) }
         selected = selected.filter { id -> lists.any { it.id == id } }.toSet()
@@ -176,10 +180,10 @@ fun FilesScreen(onClose: () -> Unit, onSendTo: (id: String, name: String) -> Uni
         .toSortedMap(compareBy<String> { it.isEmpty() }.thenBy { it.lowercase() })
     val total = lists.sumOf { it.trackCount.coerceAtLeast(0) }
 
-    Scaffold(
+    ThemedScaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            if (selected.isNotEmpty()) TopAppBar(
+            if (selected.isNotEmpty()) ThemedTopAppBar(
                 title = { Text(pluralStringResource(R.plurals.files_selected, selected.size, selected.size)) },
                 navigationIcon = { IconButton(onClick = { selected = emptySet() }) { Icon(Icons.Filled.Close, stringResource(R.string.cancel)) } },
                 actions = {
@@ -200,7 +204,7 @@ fun FilesScreen(onClose: () -> Unit, onSendTo: (id: String, name: String) -> Uni
                         }
                     }
                 },
-            ) else TopAppBar(
+            ) else ThemedTopAppBar(
                 title = {
                     Column {
                         Text(stringResource(R.string.files_title))
@@ -208,7 +212,11 @@ fun FilesScreen(onClose: () -> Unit, onSendTo: (id: String, name: String) -> Uni
                     }
                 },
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
-                actions = { HelpButton(Helps.files) },
+                actions = {
+                    // The stars of every rated song in the files, to a server that takes ratings (#102).
+                    if (lists.isNotEmpty()) IconButton(onClick = { starsOpen = true }) { Icon(Icons.Outlined.StarOutline, stringResource(R.string.library_stars_title)) }
+                    HelpButton(Helps.files)
+                },
             )
         },
     ) { padding ->
@@ -216,7 +224,7 @@ fun FilesScreen(onClose: () -> Unit, onSendTo: (id: String, name: String) -> Uni
             Column(Modifier.fillMaxSize().padding(padding).padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(stringResource(R.string.csv_empty), textAlign = TextAlign.Center)
             }
-            return@Scaffold
+            return@ThemedScaffold
         }
         LazyColumn(Modifier.padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (lists.size > 6) item(key = "search") {

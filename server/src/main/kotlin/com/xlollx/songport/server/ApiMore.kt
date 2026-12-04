@@ -1,5 +1,6 @@
 package com.xlollx.songport.server
 
+import com.xlollx.songport.sync.WantedFolder
 import com.xlollx.songport.notify.Notify
 import com.sun.net.httpserver.HttpExchange
 import com.xlollx.songport.data.ConfigBackup
@@ -123,6 +124,7 @@ internal fun Web.apiMore(ex: HttpExchange, method: String, rest: List<String>, q
             val b = body() ?: return true.also { badJson() }
             val url = b.text("url") ?: if (method == "PATCH") Api.webhook(env) else ""
             if (url.isNotEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) return true.also { error(400, "The address starts with http:// or https://.") }
+            internalAddressProblem(url)?.let { return true.also { _ -> error(403, it) } }
             val events = (b["events"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.toSet()
             events?.firstOrNull { it !in Api.EVENTS }?.let { return true.also { _ -> error(400, "Unknown event $it: ${Api.EVENTS.joinToString(", ")}.") } }
             Api.setWebhook(env, url, b.text("secret"), events)
@@ -156,6 +158,11 @@ internal fun Web.apiMore(ex: HttpExchange, method: String, rest: List<String>, q
             json(200, buildJsonObject { put("deleted", c.id) })
         }
         // ---------------------------------------------------------------- saved matches
+        // The saved matches as a CSV, streamed (Tools › Saved matches › Export): kind, to and q narrow it as the page's filters do.
+        rest == listOf("matches", "export") && method == "GET" -> {
+            val kind = try { com.xlollx.songport.sync.SavedMatchesCsv.kindOf(query["kind"]) } catch (e: IllegalArgumentException) { return true.also { _ -> error(400, e.message.orEmpty()) } }
+            streamSavedMatchesCsv(ex, kind, query["to"]?.trim()?.takeIf { it.isNotEmpty() }, query["q"].orEmpty())
+        }
         // Every saved match to one service at once (#95: a library imported anew gave its songs new ids).
         rest == listOf("matches") && method == "DELETE" -> {
             val to = query["to"]?.trim()?.takeIf { it.isNotEmpty() } ?: return true.also { error(400, "Say which service: ?to= its id (GET /api/v1/services), e.g. to=subsonic.") }
@@ -169,16 +176,43 @@ internal fun Web.apiMore(ex: HttpExchange, method: String, rest: List<String>, q
         rest == listOf("settings") && (method == "PATCH" || method == "PUT") -> {
             val b = body() ?: return true.also { badJson() }
             b.text("theme")?.let { t -> if (Theme.ALL.none { it.first == t }) return true.also { error(400, "\"theme\" is one of ${Theme.ALL.joinToString(", ") { it.first }}.") } }
+            b.text("style")?.let { t -> if (Look.STYLES.none { it.first == t }) return true.also { error(400, "\"style\" is one of ${Look.STYLES.joinToString(", ") { it.first }}.") } }
             val schedule = b.text("backupSchedule")?.uppercase()?.let { s ->
                 Schedule.entries.firstOrNull { it.name == s && it in listOf(Schedule.MANUAL, Schedule.DAILY, Schedule.WEEKLY) }
                     ?: return true.also { error(400, "\"backupSchedule\" is manual, daily or weekly.") }
             }
             val folder = if (b.containsKey("backupFolder")) b.text("backupFolder").orEmpty() else null
             folder?.takeIf { it.isNotEmpty() }?.let { f -> backupFolderProblem(f)?.let { return true.also { _ -> error(400, it) } } }
+            // "Also save to a folder" (Tools › Missing on my server): the folder, its formats, one file per sync.
+            val wFolder = if (b.containsKey("wantedFolder")) b.text("wantedFolder").orEmpty().trim() else null
+            val touchesWanted = wFolder != null || b.containsKey("wantedFolderFormats") || b.containsKey("wantedFolderPerSync")
+            if (touchesWanted && !env.may(Permissions.FOLDERS)) return true.also { error(403, "Folders on the server are not turned on for you: ask the admin.") }
+            wFolder?.takeIf { it.isNotEmpty() }?.let { f -> wantedFolderProblem(f)?.let { return true.also { _ -> error(400, it) } } }
+            val wFormats = if (b.containsKey("wantedFolderFormats")) {
+                val given = (b["wantedFolderFormats"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: b.text("wantedFolderFormats").orEmpty().split(',')
+                val names = given.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                if (names.any { n -> WantedFolder.parseFormats(n).isEmpty() }) return true.also { error(400, "\"wantedFolderFormats\" is some of csv, simple_csv, m3u, text, json, lidarr.") }
+                WantedFolder.formatsString(WantedFolder.parseFormats(names.joinToString(",")))
+            } else null
+            val wPerSync = b.flag("wantedFolderPerSync")
+            // The games folder (osu! and Beat Saber as targets): where their files go.
+            val gFolder = if (b.containsKey("gamesFolder")) b.text("gamesFolder").orEmpty().trim() else null
+            if (gFolder != null && !env.may(Permissions.FOLDERS)) return true.also { error(403, "Folders on the server are not turned on for you: ask the admin.") }
+            gFolder?.takeIf { it.isNotEmpty() }?.let { f -> wantedFolderProblem(f)?.let { return true.also { _ -> error(400, it) } } }
             val updates = b.flag("updatesCheck")
             if (updates != null && !seesUpdates()) return true.also { error(403, "The update check is the admin's.") }
             b.text("theme")?.let { Theme.set(env, it) }
-            env.store.updateSettings { s -> s.copy(backupSchedule = schedule ?: s.backupSchedule, backupFolder = folder ?: s.backupFolder) }
+            if (b.containsKey("style") || b.containsKey("texture") || b.containsKey("fillCards"))
+                Look.set(env, b.text("style") ?: Look.style(env), b.flag("texture") ?: Look.texture(env), b.flag("fillCards") ?: Look.fill(env))
+            val isrc = b.flag("isrcLookup")
+            env.store.updateSettings { s ->
+                s.copy(
+                    backupSchedule = schedule ?: s.backupSchedule, backupFolder = folder ?: s.backupFolder,
+                    wantedFolder = wFolder ?: s.wantedFolder, gamesFolder = gFolder ?: s.gamesFolder, wantedFolderFormats = wFormats ?: s.wantedFolderFormats, wantedFolderPerSync = wPerSync ?: s.wantedFolderPerSync,
+                    isrcLookup = isrc ?: s.isrcLookup,
+                )
+            }
+            if (touchesWanted) WantedFolderServer.run(env)
             updates?.let { Updates.setEnabled(it) }
             json(200, settingsJson())
         }
@@ -440,12 +474,40 @@ private fun Web.webhookJson() = buildJsonObject {
 private fun Web.settingsJson() = buildJsonObject {
     val s = env.store.data.settings
     put("theme", Theme.of(env))
+    put("style", Look.style(env)); put("texture", Look.texture(env)); put("fillCards", Look.fill(env))
     put("backupSchedule", s.backupSchedule.name.lowercase())
-    if (env.may(Permissions.FOLDERS)) put("backupFolder", s.backupFolder)
+    if (env.may(Permissions.FOLDERS)) {
+        put("backupFolder", s.backupFolder)
+        put("wantedFolder", s.wantedFolder)
+        put("gamesFolder", s.gamesFolder)
+        put("wantedFolderFormats", buildJsonArray { WantedFolder.parseFormats(s.wantedFolderFormats).let { f -> WantedFolder.FORMATS.filter { it in f }.forEach { add(it.name.lowercase()) } } })
+        put("wantedFolderPerSync", s.wantedFolderPerSync)
+        put("wantedFolderProblem", WantedFolderServer.problem(env).orEmpty())
+    }
     put("fileNameLayout", PlaylistFiles.NameLayout.of(s.fileNameLayout).name)
     put("fileNamePatterns", buildJsonArray { s.fileNamePatterns.forEach { add(it) } })
     if (seesUpdates()) put("updatesCheck", Updates.enabled)
+    put("isrcLookup", s.isrcLookup)
 }
+
+/**
+ * On a shared server, why someone who is not the admin may not have the server call [url]: it is this
+ * machine itself or a link-local address (a cloud's metadata service, 169.254.169.254). Null when it
+ * may, and for a name that does not resolve (the call fails by itself). The admin and a single-user
+ * server are never asked.
+ */
+internal fun Web.internalAddressProblem(url: String?): String? {
+    if (sharedRoot == null || url.isNullOrBlank()) return null
+    val u = url.trim().let { if ("://" in it) it else "http://$it" }
+    val host = runCatching { java.net.URI(u).host }.getOrNull()?.removePrefix("[")?.removeSuffix("]")?.takeIf { it.isNotEmpty() } ?: return null
+    val all = runCatching { java.net.InetAddress.getAllByName(host) }.getOrNull() ?: return null
+    if (all.none { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress }) return null
+    return "$host is the server's own address or a link-local one: on a shared server only the admin can use it."
+}
+
+/** [internalAddressProblem] of the first of a notification channel's settings that is an address. */
+internal fun Web.internalAddressProblem(c: Notify.Channel): String? =
+    c.values.values.filter { it.startsWith("http://", true) || it.startsWith("https://", true) }.firstNotNullOfOrNull { internalAddressProblem(it) }
 
 /** Why [folder] cannot take the backups' copies, or null when it can (the page's own checks). */
 internal fun Web.backupFolderProblem(folder: String): String? {
@@ -471,6 +533,7 @@ private fun Web.saveChannel(old: Notify.Channel?, b: JsonObject?, json: (Int, Js
     val values = kind.fields.associate { f -> f.key to (given[f.key] ?: if (f.secret) "" else old?.takeIf { it.kind == kind }?.value(f.key) ?: f.default) }
     val c = Notify.build(old?.id ?: Notify.newId(), kind, b.text("name") ?: old?.name ?: kind.label, b.flag("enabled") ?: old?.enabled ?: true, events, values, old)
         .getOrElse { return error(400, it.message ?: "Not saved.") }
+    internalAddressProblem(c)?.let { return error(403, it) }
     Notify.put(env, c)
     env.log("notify", "${if (old == null) "added" else "changed"} ${c.name} (${c.kind.label}) through the API")
     json(if (old == null) 201 else 200, Notify.shown(c))

@@ -8,6 +8,8 @@ import org.junit.Test
 class PlaylistFilesTest {
 
     @Test fun detectsFormats() {
+        assertEquals("[playlist]", PlaylistFiles.PLS_HEADER)
+        assertEquals(PlaylistFiles.Format.PLS, PlaylistFiles.detect("x", "[Playlist]\nFile1=a.mp3\n"))
         assertEquals(PlaylistFiles.Format.M3U, PlaylistFiles.detect("a.m3u8", "#EXTM3U\n"))
         assertEquals(PlaylistFiles.Format.M3U, PlaylistFiles.detect("boh", "#EXTM3U\n#EXTINF:1,a\n"))
         assertEquals(PlaylistFiles.Format.ITUNES_XML, PlaylistFiles.detect("Libreria.xml", "<?xml version=\"1.0\"?>\n<!DOCTYPE plist>\n<plist version=\"1.0\">"))
@@ -359,5 +361,37 @@ class PlaylistFilesTest {
         val back = PlaylistFiles.parse("x.json", text)
         assertEquals(listOf("One \"Quoted\"", "Two"), back.map { it.title })
         assertEquals(listOf("A", "B"), back[0].artists)
+    }
+
+    @Test fun shazamCsvWithPreambleIsRecognisedByStructure() {
+        val csv = "Shazam Library\nIndex,TagTime,Title,Artist,URL,TrackKey\n" +
+            "1,2024-03-01,Get Lucky,Daft Punk,https://www.shazam.com/track/1,1\n2,2024-03-02,Volare,Domenico Modugno,https://www.shazam.com/track/2,2\n"
+        val t = PlaylistFiles.parse("export", csv)
+        assertEquals(listOf("Get Lucky", "Volare"), t.map { it.title })
+        assertEquals(listOf("Daft Punk"), t[0].artists)
+    }
+
+    @Test fun exportifyCsvAnyName() {
+        val csv = "\"Track URI\",\"Track Name\",\"Album Name\",\"Artist Name(s)\",\"Release Date\",\"Duration (ms)\",\"Popularity\",\"ISRC\"\n" +
+            "\"spotify:track:1\",\"Get Lucky\",\"Random Access Memories\",\"Daft Punk, Pharrell Williams\",\"2013-05-17\",\"369626\",\"80\",\"GBTDF1300003\"\n"
+        val t = PlaylistFiles.parse("my playlist", csv).single()
+        assertEquals("Random Access Memories", t.album)
+        assertEquals(listOf("Daft Punk", "Pharrell Williams"), t.artists)
+        assertEquals(369_626L, t.durationMs)
+        assertEquals("GBTDF1300003", t.isrc)
+    }
+
+    @Test fun jspfImportAndRoundTrip() {
+        val jspf = """{"playlist":{"title":"Mix","creator":"someone","track":[
+            {"title":"Get Lucky","creator":"Daft Punk & Pharrell Williams","album":"Random Access Memories","duration":369626,"identifier":["https://musicbrainz.org/recording/x","isrc:GBTDF1300003"]},
+            {"title":"Intro","creator":"Band","duration":8000}]}}"""
+        val t = PlaylistFiles.parse("mix.jspf", jspf)
+        assertEquals(2, t.size)
+        assertEquals(listOf("Daft Punk & Pharrell Williams"), t[0].artists)
+        assertEquals(369_626L, t[0].durationMs)
+        assertEquals("GBTDF1300003", t[0].isrc)
+        assertEquals(8_000L, t[1].durationMs)
+        val back = PlaylistFiles.parse("x.jspf", PlaylistFiles.toJspf("Mix", t))
+        assertEquals(t.map { it.title to it.isrc }, back.map { it.title to it.isrc })
     }
 }

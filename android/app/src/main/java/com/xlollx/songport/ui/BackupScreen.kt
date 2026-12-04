@@ -86,13 +86,7 @@ fun BackupScreen(onClose: () -> Unit) {
     // ---- the set-up as a file
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri != null) scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    // With the notification channels, never their secrets (Notify.intoBackup).
-                    val text = com.xlollx.songport.notify.Notify.intoBackup(ctx.env, ConfigBackup.export(ctx.env, "Trackhop ${BuildConfig.VERSION_NAME} (Android)", deviceName = android.os.Build.MODEL.orEmpty()))
-                    com.xlollx.songport.data.DocumentWrite.text(ctx, uri, text)
-                }.isSuccess
-            }
+            val ok = withContext(Dispatchers.IO) { saveConfigBackup(ctx, uri) }
             snackbar.showSnackbar(ctx.getString(if (ok) R.string.backup_config_saved else R.string.export_not_saved))
         }
     }
@@ -207,9 +201,9 @@ fun BackupScreen(onClose: () -> Unit) {
         store.updateSettings { it.copy(backupSchedule = s) }; Scheduler.applyBackup(ctx)
     }
 
-    Scaffold(
+    ThemedScaffold(
         topBar = {
-            TopAppBar(
+            ThemedTopAppBar(
                 title = { Text(stringResource(R.string.backup_title)) },
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
             )
@@ -237,6 +231,8 @@ fun BackupScreen(onClose: () -> Unit) {
                     trailing = if (running) { { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) } } else null,
                 ) { BackupExport.start(ctx) }
             }
+            // The copies made before big syncs (sync/DestinationCopies), each to restore.
+            DestinationCopiesSection(snackbar)
             val folder = settings.backupFolder
             PrefSection(stringResource(R.string.backup_auto_section), accent = JobColor.TEAL, description = stringResource(R.string.backup_auto_desc), help = { HelpButton(Helps.backups) }) {
                 PrefRow(Icons.Filled.Schedule, stringResource(R.string.editor_schedule), scheduleLabel(settings.backupSchedule)) { scheduleOpen = true }
@@ -478,3 +474,9 @@ private fun FullBackupDialogs(snackbar: SnackbarHostState, locked: String?, onLo
         )
     }
 }
+
+/** The set-up as a .trackhop file at [uri] (with the notification channels, never their secrets); false when it could not be written. Off the main thread. */
+internal fun saveConfigBackup(ctx: android.content.Context, uri: android.net.Uri): Boolean = runCatching {
+    val text = com.xlollx.songport.notify.Notify.intoBackup(ctx.env, ConfigBackup.export(ctx.env, "Trackhop ${BuildConfig.VERSION_NAME} (Android)", deviceName = android.os.Build.MODEL.orEmpty()))
+    com.xlollx.songport.data.DocumentWrite.text(ctx, uri, text)
+}.isSuccess

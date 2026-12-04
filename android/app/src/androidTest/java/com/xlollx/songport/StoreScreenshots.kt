@@ -447,6 +447,7 @@ class StoreScreenshots {
     /** The official connectors 2.2's chooser lists besides the demo's (nothing signed in, nothing fetched), and the radio. */
     private fun more22() = listOf(
         Factory(com.xlollx.songport.providers.KoelProvider.SERVICE) { com.xlollx.songport.providers.KoelProvider(it) },
+        Factory(com.xlollx.songport.providers.FunkwhaleProvider.SERVICE) { com.xlollx.songport.providers.FunkwhaleProvider(it) },
         Factory(com.xlollx.songport.providers.EmbyProvider.SERVICE) { com.xlollx.songport.providers.EmbyProvider(it) },
         Factory(com.xlollx.songport.providers.LyrionProvider.SERVICE) { com.xlollx.songport.providers.LyrionProvider(it) },
         Factory(com.xlollx.songport.providers.MopidyProvider.SERVICE) { com.xlollx.songport.providers.MopidyProvider(it) },
@@ -1117,6 +1118,8 @@ class StoreScreenshots {
             }
             fun selecting() {
                 waitText(firstJob)
+                compose.onNode(androidx.compose.ui.test.hasTestTag(com.xlollx.songport.ui.SYNCS_MENU_TAG)).performSemanticsAction(SemanticsActions.OnClick)
+                compose.waitForIdle()
                 compose.onNode(androidx.compose.ui.test.hasTestTag(com.xlollx.songport.ui.SELECT_SYNCS_TAG)).performSemanticsAction(SemanticsActions.OnClick)
                 compose.waitForIdle()
                 listOf(firstJob, workout.second, Demo.CAROUSEL_NAME).forEach { tick(it) }

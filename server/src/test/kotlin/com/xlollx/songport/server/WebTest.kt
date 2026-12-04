@@ -235,11 +235,68 @@ class WebTest {
         assertTrue(env.store.job("r")!!.copyRatings)
         post("/syncs/r/schedule", "name=r&every=1440&changes=add&ratings=1", *origin)
         assertFalse(env.store.job("r")!!.copyRatings)
+        // #80: the album-derived stars, only with the ratings.
+        assertTrue(get("/syncs/r").body().contains("Copy album-derived stars too"))
+        post("/syncs/r/schedule", "name=r&every=1440&changes=add&ratings=1&copyComputedRatings=on", *origin)
+        assertFalse(env.store.job("r")!!.copyComputedRatings)
+        post("/syncs/r/schedule", "name=r&every=1440&changes=add&ratings=1&copyRatings=on&copyComputedRatings=on", *origin)
+        assertTrue(env.store.job("r")!!.copyRatings && env.store.job("r")!!.copyComputedRatings)
+        // Several syncs at once (Select › Edit): only those that offer the ratings take the choice.
+        assertTrue(post("/syncs/bulk", "action=edit&job=r&job=n", *origin).body().contains("Star ratings"))
+        post("/syncs/bulk", "action=edit-apply&job=r&job=n&ratings=own", *origin)
+        assertTrue(env.store.job("r")!!.copyRatings); assertFalse(env.store.job("r")!!.copyComputedRatings)
+        assertFalse(env.store.job("n")!!.copyRatings)
+        post("/syncs/bulk", "action=edit-apply&job=r&job=n&ratings=all", *origin)
+        assertTrue(env.store.job("r")!!.copyComputedRatings); assertFalse(env.store.job("n")!!.copyComputedRatings)
+        post("/syncs/bulk", "action=edit-apply&job=r&ratings=off", *origin)
+        assertFalse(env.store.job("r")!!.copyRatings || env.store.job("r")!!.copyComputedRatings)
+        // Every other per-sync option at once: the order only where the target can move tracks, the matching rules for both.
+        val page = post("/syncs/bulk", "action=edit&job=r&job=n", *origin).body()
+        assertTrue(page.contains("Keep the source's order") && page.contains("Matching: how strict"))
+        post("/syncs/bulk", "action=edit-apply&job=r&job=n&keeporder=on&strictness=strict&explicit=clean&samealbum=on&studioonly=on&artistsdiffer=on", *origin)
+        assertTrue(env.store.job("r")!!.keepOrder); assertFalse(env.store.job("n")!!.keepOrder)
+        val rules = com.xlollx.songport.model.MatchPolicy(strictness = 1, explicit = -1, sameAlbum = true, studioOnly = true, artistsMayDiffer = true)
+        assertEquals(rules, env.store.job("r")!!.policy); assertEquals(rules, env.store.job("n")!!.policy)
+        // Left as they are: an empty choice touches nothing; one field changes one rule.
+        post("/syncs/bulk", "action=edit-apply&job=r&job=n&keeporder=&strictness=loose", *origin)
+        assertTrue(env.store.job("r")!!.keepOrder); assertEquals(rules.copy(strictness = -1), env.store.job("n")!!.policy)
+        post("/syncs/bulk", "action=edit-apply&job=r&keeporder=off", *origin)
+        assertFalse(env.store.job("r")!!.keepOrder)
+        post("/syncs/r/schedule", "name=r&every=1440&changes=add&ratings=1", *origin)
         // A run's ratings beside its added and removed tracks.
         val report = com.xlollx.songport.model.SyncReport("rep", "r", "r", System.currentTimeMillis(), 1000, added = 2, ratingsSet = 3)
         env.store.addReport(report)
         env.store.upsertJob(env.store.job("r")!!.copy(lastReportId = "rep"))
         assertTrue(get("/syncs/r").body().contains("★ 3 ratings set"))
+    }
+
+    // #103: "Search again the N not found" on the last run, as the app's "Retry the N".
+    @Test fun theLastRunsNotFoundCanBeSearchedAgain() {
+        val m = com.xlollx.songport.model.PlaylistRef("csv", "Lib", "Lib")
+        env.store.upsertJob(com.xlollx.songport.model.SyncJob("nf", "nf", m, com.xlollx.songport.model.PlaylistRef("subsonic", "p", "p")))
+        env.store.putMisses(listOf("a", "b").map { com.xlollx.songport.data.FileStore.cacheKey("csv", it, "subsonic") })
+        fun t(id: String) = com.xlollx.songport.model.Track(id, id, listOf("Band"))
+        env.store.addReport(com.xlollx.songport.model.SyncReport("old", "nf", "nf", 1, 0, unmatchedTracks = listOf(t("a"))))
+        env.store.addReport(com.xlollx.songport.model.SyncReport("new", "nf", "nf", 2, 0, unmatchedTracks = listOf(t("a"), t("b"))))
+        val page = get("/syncs/nf").body()
+        // Offered once, on the latest run.
+        assertEquals(1, Regex("Search again the 2 not found").findAll(page).count())
+        assertFalse(page.contains("Search again the 1 not found"))
+        assertTrue(get("/syncs/nf/review/new").body().contains("Search again the 2 not found"))
+        assertFalse(get("/syncs/nf/review/old").body().contains("Search again the"))
+        assertEquals(303, post("/syncs/nf/retry-not-found", "", *origin).statusCode())
+        assertFalse(env.store.cachedMiss("csv", "a", "subsonic"))
+        assertFalse(env.store.cachedMiss("csv", "b", "subsonic"))
+    }
+
+    @Test fun theNotFoundOfASyncToMyServerOpensItsMissingList() {
+        fun t(id: String) = com.xlollx.songport.model.Track(id, id, listOf("Band"))
+        val src = com.xlollx.songport.model.PlaylistRef("csv", "Lib", "Lib")
+        env.store.upsertJob(com.xlollx.songport.model.SyncJob("toserver", "toserver", src, com.xlollx.songport.model.PlaylistRef("subsonic", "p", "p")))
+        env.store.upsertJob(com.xlollx.songport.model.SyncJob("tofile", "tofile", src, com.xlollx.songport.model.PlaylistRef("csv", "p", "p")))
+        for (id in listOf("toserver", "tofile")) env.store.addReport(com.xlollx.songport.model.SyncReport("r-$id", id, id, 1, 0, unmatched = listOf("Band – a"), unmatchedTracks = listOf(t("a"))))
+        assertTrue(get("/syncs/toserver").body().contains("""href="/tools/wanted?sync=toserver""""))
+        assertFalse(get("/syncs/tofile").body().contains("/tools/wanted?sync="))
     }
 
     @Test fun thePageNamesColoursTagsStarsAndFilters() {
@@ -374,7 +431,7 @@ class WebTest {
         f.bufferedWriter().use { w ->
             if (boundary != null) w.write("--$boundary\r\nContent-Disposition: form-data; name=\"names\"\r\n\r\nAUTO\r\n--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"iTunes Library.xml\"\r\nContent-Type: text/xml\r\n\r\n")
             w.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"x\">\n<plist version=\"1.0\"><dict><key>Tracks</key><dict>")
-            for (i in 1..songs) w.write("<key>$i</key><dict><key>Track ID</key><integer>$i</integer><key>Name</key><string>Song $i</string><key>Artist</key><string>Band ${i % 300}</string><key>Total Time</key><integer>200000</integer><key>Location</key><string>file:///Users/me/Music/Media/Band%20${i % 300}/Album/${i}%20Song%20with%20a%20long%20file%20name.m4a</string></dict>")
+            for (i in 1..songs) w.write("<key>$i</key><dict><key>Track ID</key><integer>$i</integer><key>Name</key><string>Song $i</string><key>Artist</key><string>Band ${i % 300}</string><key>Total Time</key><integer>200000</integer><key>Genre</key><string>${if (i % 2 == 0) "Rock" else "Jazz"}</string><key>Year</key><integer>${1990 + i % 10}</integer><key>Play Count</key><integer>$i</integer><key>Location</key><string>file:///Users/me/Music/Media/Band%20${i % 300}/Album/${i}%20Song%20with%20a%20long%20file%20name.m4a</string></dict>")
             w.write("</dict><key>Playlists</key><array>")
             w.write("<dict><key>Name</key><string>Library</string><key>Master</key><true/><key>Playlist Items</key><array><dict><key>Track ID</key><integer>1</integer></dict></array></dict>")
             w.write("<dict><key>Name</key><string>Gym</string><key>Playlist Persistent ID</key><string>F1</string><key>Folder</key><true/></dict>")
@@ -416,6 +473,37 @@ class WebTest {
         assertFalse(File(data, "csv/Road Trip.csv").exists())
         // Used once: the same choice again finds nothing.
         assertTrue(post("/files/library", "t=$t&p=1", *origin).headers().firstValue("Location").orElse("").contains("err="))
+    }
+
+    // #92: playlists made from a library by filters: counted live, queued, and saved with the ticked ones.
+    @Test fun anItunesLibraryOffersFiltersThatBecomePlaylists() {
+        val boundary = "----trackhop92"
+        val body = tmp.newFile("upload92.bin")
+        writeLibrary(body, songs = 10, boundary = boundary)
+        val res = client.send(
+            HttpRequest.newBuilder(URI("$base/files")).header("Authorization", auth).header("Origin", base)
+                .header("Content-Type", "multipart/form-data; boundary=$boundary").POST(HttpRequest.BodyPublishers.ofFile(body.toPath())).build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+        val to = res.headers().firstValue("Location").orElse("")
+        val t = to.substringAfter("t=")
+        val page = get(to).body()
+        assertTrue(page, page.contains("Make playlists from your library") && page.contains("name=\"g\" value=\"Jazz\""))
+        // The live count and the page after "Show how many match" say the same.
+        val count = get("/files/library?t=$t&count=1&g=Jazz&yf=1990&yt=1993").body()
+        assertTrue(count, count.contains("2 songs match") && count.contains("Band 1 – Song 1"))
+        assertTrue(get("/files/library?t=$t&f=1&g=Jazz&yf=1990&yt=1993").body().contains("2 songs match"))
+        assertTrue(get("/files/library?t=$t&f=1&yf=2000&yt=1990").body().contains("goes backwards"))
+        // Add this playlist: it waits in "To add"; nothing is saved yet.
+        val queued = post("/files/library/filter", "t=$t&f=1&g=Jazz&yf=1990&yt=1993&name=Old+jazz", *origin)
+        assertEquals(303, queued.statusCode())
+        assertFalse(File(data, "csv/Old jazz.csv").exists())
+        assertTrue(get("/files/library?t=$t&f=1").body().contains("To add (1)"))
+        assertTrue(post("/files/library/filter", "t=$t&f=1", *origin).headers().firstValue("Location").orElse("").contains("err="))
+        // One button saves it, with no playlist ticked.
+        val add = post("/files/library", "t=$t", *origin)
+        assertTrue(add.headers().firstValue("Location").orElse(""), add.headers().firstValue("Location").orElse("").contains("ok="))
+        assertEquals(listOf("Song 1", "Song 3"), com.xlollx.songport.sync.CsvCodec.parse(File(data, "csv/Old jazz.csv").readText()).map { it.title })
     }
 
     // #79: "Select all" ticks every playlist of the library, the smart ones too; "None" none; by default your own ones.
@@ -469,6 +557,24 @@ class WebTest {
         assertEquals(page, 1, links.size)
         assertEquals(2, ticked(links.single()))
         assertTrue(page.contains("""<a href="/tools/wanted?view=albums&amp;tick=all">Select all</a> · <a href="/tools/wanted?view=albums">None</a>"""))
+    }
+
+    @Test fun theMissingListLinksToStoreSearchesAndPointsToTheFolderCard() {
+        fun t(id: String, title: String, album: String) = com.xlollx.songport.model.Track(id, title, listOf("Sigur Rós"), album = album)
+        env.store.update { d ->
+            d.copy(
+                jobs = d.jobs + com.xlollx.songport.model.SyncJob("w", "To Navidrome", com.xlollx.songport.model.PlaylistRef("spotify", "p", "P"), com.xlollx.songport.model.PlaylistRef("subsonic", "t", "T")),
+                reports = listOf(com.xlollx.songport.model.SyncReport("rw", "w", "To Navidrome", 1_780_000_000_000, 10, sourceCount = 1, unmatchedTracks = listOf(t("s1", "Hoppípolla", "Takk")))) + d.reports,
+            )
+        }
+        val page = get("/tools/wanted").body()
+        assertTrue(page, page.contains("https://bandcamp.com/search?q=Sigur+R%C3%B3s+Hopp%C3%ADpolla&amp;item_type=t"))
+        assertTrue(page, Regex("""https://www\.qobuz\.com/[a-z]{2}-[a-z]{2}/search\?q=Sigur\+R%C3%B3s\+Hopp%C3%ADpolla"""").containsMatchIn(page))
+        assertTrue(page.contains("""<a href="#folder"><b>Send this list to a folder on your server</b></a>"""))
+        assertTrue(page.contains("""id="folder""""))
+        assertFalse(page.contains("Lidarr connects") || page.contains("affiliate"))
+        // By album: the links search the album.
+        assertTrue(get("/tools/wanted?view=albums").body().contains("https://bandcamp.com/search?q=Sigur+R%C3%B3s+Takk&amp;item_type=a"))
     }
 
     @Test fun aPlaylistsTracksCanAllBeTickedOrNone() {
@@ -676,6 +782,10 @@ class WebTest {
         val csv = get("/tools/wanted?format=csv")
         assertTrue(csv.headers().firstValue("Content-Disposition").get().contains("missing-on-my-server.csv"))
         assertTrue(csv.body().contains("Paranoid <live>,Black Sabbath,Paranoid"))
+        val simple = get("/tools/wanted?format=simple_csv")
+        assertTrue(simple.headers().firstValue("Content-Disposition").get().contains("missing-on-my-server-simple.csv"))
+        assertTrue(simple.body().startsWith("artist,title,album,length\r\n"))
+        assertTrue(get("/tools/wanted").body().contains("format=simple_csv"))
         val id = com.xlollx.songport.sync.Wanted.list(env.store.data).single().id
         assertEquals(303, post("/tools/wanted", "action=tick&id=${java.net.URLEncoder.encode(id, "UTF-8")}", *origin).statusCode())
         assertTrue(get("/tools/wanted").body().contains("Nothing missing"))
@@ -858,7 +968,7 @@ class WebTest {
         // Prometheus metrics: one series per sync, labelled with its name.
         val metrics = api("/api/v1/metrics", token)
         assertTrue(metrics.headers().firstValue("Content-Type").orElse("").startsWith("text/plain"))
-        assertTrue(metrics.body(), metrics.body().contains("trackhop_syncs 1") && metrics.body().contains("trackhop_sync_last_added{id=\"j9\",name=\"Api\"} 1"))
+        assertTrue(metrics.body(), metrics.body().contains("trackhop_syncs 1") && metrics.body().contains("trackhop_sync_last_added{id=\"j9\",name=\"Api\"} 1") && metrics.body().contains("trackhop_sync_runs_failed_total{id=\"j9\""))
         // The set-up as a .trackhop file.
         assertTrue(api("/api/v1/config", token).body().contains("\"format\": \"trackhop-config\""))
         // A playlist file pushed in the body, then listed.
@@ -1004,6 +1114,19 @@ class WebTest {
         assertTrue(File(data, "csv/Two.csv").isFile)
     }
 
+    /** Held removals of a source that renews itself: the page offers "turn it on", one tap, and the removals need no tick any more. */
+    @Test fun heldRemovalsOfARenewingSourceOfferTheSwitch() {
+        assertEquals(303, post("/connectors/add", "service=csv", *origin).statusCode())
+        File(data, "csv").mkdirs()
+        File(data, "csv/daylist.csv").writeText("title,artist\nSong,Someone\n")
+        File(data, "csv/Two.csv").writeText("title,artist\nSong,Someone\n" + (1..12).joinToString("") { "Gone $it,Old $it\n" })
+        env.store.upsertJob(com.xlollx.songport.model.SyncJob("d", "Daylist", com.xlollx.songport.model.PlaylistRef("csv", "daylist", "daylist"), com.xlollx.songport.model.PlaylistRef("csv", "Two", "Two"), mirrorRemovals = true))
+        assertTrue(get("/syncs/d/removals").body().contains("This playlist changes by itself: turn it on"))
+        assertEquals(303, post("/syncs/d/removals", "follows=on", *origin).statusCode())
+        assertTrue(env.store.job("d")!!.followsChanges)
+        assertTrue(get("/syncs/d/removals").body().contains("nothing is held back now"))
+    }
+
     /** Removals a run held back: the sync says how many, its page lists them, and a tick lets one run make them. */
     @Test fun heldRemovalsAreSeenAndConfirmedOnThePage() {
         assertEquals(303, post("/connectors/add", "service=csv", *origin).statusCode())
@@ -1036,6 +1159,42 @@ class WebTest {
         assertEquals(0, env.store.report(env.store.job("m")!!.lastReportId!!)!!.heldBack)
         assertFalse(get("/syncs/m").body().contains("held back</a>"))
         assertTrue(get("/syncs/m/removals").body().contains("nothing is held back now"))
+    }
+
+    /**
+     * A new sync that mirrors a Spotify-made source starts with "The source renews itself" on; a playlist
+     * of one's own that is only named so ("daylist", "Chill Mix") keeps its removal guard, and a form that
+     * says "follows" itself is never overridden.
+     */
+    @Test fun aRenewingSourceFollowsItsNewVersionsFromTheStart() {
+        assertEquals(303, post("/connectors/add", "service=csv", *origin).statusCode())
+        File(data, "csv").mkdirs()
+        File(data, "csv/daylist.csv").writeText("title,artist\nSong,Someone\n")
+        File(data, "csv/Plain.csv").writeText("title,artist\nSong,Someone\n")
+        assertTrue(get("/syncs/new?src=csv&dst=csv").body().contains("The source renews itself (daylist, Blend, Discover Weekly)"))
+        for (n in listOf("daylist", "Plain")) post("/syncs", "src=csv&dst=csv&srcPlaylist=$n&dstPlaylist=&name=$n&schedule=WEEKLY&changes=mirror", *origin)
+        assertFalse(env.store.data.jobs.single { it.name == "daylist" }.followsChanges)
+        assertFalse(env.store.data.jobs.single { it.name == "Plain" }.followsChanges)
+        val web = Web(env, Runner(env), Auth(env), "sekret", "test")
+        val made = com.xlollx.songport.model.SyncJob("m", "m", com.xlollx.songport.model.PlaylistRef("spotify", "37i9dQZF1E39abc", "Blend"), com.xlollx.songport.model.PlaylistRef("csv", "t", "t"), mirrorRemovals = true)
+        assertTrue(web.withAutoFollows(made).followsChanges)
+        assertFalse(web.withAutoFollows(made, mapOf("follows" to "off")).followsChanges)
+        val mine = made.copy(source = com.xlollx.songport.model.PlaylistRef("subsonic", "pl-7", "Chill Mix"))
+        assertFalse(web.withAutoFollows(mine).followsChanges)
+    }
+
+    /** "Sync anyway" confirms only what the last run stopped for: a shrink confirmation nobody saw would wait for a later run. */
+    @Test fun syncAnywayConfirmsOnlyWhatTheLastRunAskedFor() {
+        val job = com.xlollx.songport.model.SyncJob("a", "a", com.xlollx.songport.model.PlaylistRef("csv", "s", "s"), com.xlollx.songport.model.PlaylistRef("csv", "t", "t"))
+        env.store.upsertJob(job)
+        env.store.addReport(com.xlollx.songport.model.SyncReport(id = "r1", jobId = "a", jobName = "a", startedEpoch = 1, durationMs = 1, copyFailed = true))
+        Api.confirmAnyway(env, env.store.job("a")!!)
+        assertFalse(env.store.takeTargetShrinkConfirmation("a"))
+        assertTrue(com.xlollx.songport.sync.DestinationCopies.takeConfirmation(env, "a"))
+        env.store.addReport(com.xlollx.songport.model.SyncReport(id = "r2", jobId = "a", jobName = "a", startedEpoch = 2, durationMs = 1, targetShrunkFrom = 40))
+        Api.confirmAnyway(env, env.store.job("a")!!)
+        assertFalse(com.xlollx.songport.sync.DestinationCopies.takeConfirmation(env, "a"))
+        assertTrue(env.store.takeTargetShrinkConfirmation("a"))
     }
 
     /** "Keep every track": chosen in the new sync's form and on its page, shown on its card, kept by a config backup. */

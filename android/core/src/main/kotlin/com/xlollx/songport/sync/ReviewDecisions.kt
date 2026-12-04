@@ -3,6 +3,7 @@ package com.xlollx.songport.sync
 import com.xlollx.songport.data.FileStore
 import com.xlollx.songport.data.StoreData
 import com.xlollx.songport.model.SyncJob
+import com.xlollx.songport.model.Track
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -25,7 +26,19 @@ enum class DecisionKind { IGNORE, MATCH, KEEP }
  * is right), and when it was made (epoch ms).
  */
 @Serializable
-data class ReviewDecision(val kind: DecisionKind, val track: String? = null, val at: Long)
+data class ReviewDecision(val kind: DecisionKind, val track: String? = null, val at: Long, val source: Named? = null, val chosen: Named? = null)
+
+/**
+ * A song's title and artists, kept with the choice made about it so Saved matches can name the rows
+ * without reading any playlist (the songs a service no longer lists too). Local: never exchanged.
+ */
+@Serializable
+data class Named(val title: String, val artist: String = "") {
+    fun track(id: String) = Track(id = id, title = title, artists = if (artist.isBlank()) emptyList() else listOf(artist))
+    companion object {
+        fun of(t: Track?): Named? = t?.takeIf { it.title.isNotBlank() }?.let { Named(it.title, it.artistLine) }
+    }
+}
 
 /** A sync handed over to the user's own server: its id there, when, and whether it was on here before. */
 @Serializable
@@ -86,6 +99,7 @@ object ReviewDecisions {
             val won = incoming.filter { (id, dec) -> wins(dec, d.reviewDecisions[key(id)]) }
             taken = won.size
             if (won.isEmpty()) return@update d
+            val listed = FileStore.listedReport(d, job)?.id
             val ignored = won.filterValues { it.kind == DecisionKind.IGNORE }.keys
             val matched = won.filterValues { it.kind != DecisionKind.IGNORE && it.track != null }.mapValues { it.value.track!! }
             val matchKeys = matched.mapKeys { key(it.key) }
@@ -103,7 +117,7 @@ object ReviewDecisions {
                     if (j.id != job.id) j else j.copy(ignoredSourceIds = ((j.ignoredSourceIds - matched.keys) + ignored).distinct().takeLast(MAX_STORED))
                 },
                 reports = d.reports.map { r ->
-                    if (r.id != job.lastReportId) r else {
+                    if (r.id != listed) r else {
                         val gone = r.unmatchedTracks.filter { it.id in won.keys }
                         val names = gone.map { it.toString() }.toSet()
                         r.copy(

@@ -35,11 +35,18 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+# One run at a time per branch, none cancelled: two close pushes cannot publish out of order.
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   server:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # the image on ghcr.io (only used when it is published)
     env:
       PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # Docker Hub only when both secrets are there (an access token with Read, Write, Delete: the
@@ -90,6 +97,24 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Is this version out already?
+        # "latest" and "<version>" are written once, when server/VERSION is new: a push to main that does
+        # not bump it (an app-only release, a fix on the way) must not overwrite the image people already
+        # run as that version. Without an answer from ghcr.io the run fails rather than guessing.
+        id: out
+        if: env.PUBLISH == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          if res=$(docker buildx imagetools inspect "ghcr.io/xlollx/trackhop:$VERSION" 2>&1); then
+            echo "::notice::ghcr.io/xlollx/trackhop:$VERSION exists already: the image is built and tested, not published."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          elif grep -qiE 'not found|manifest unknown|name unknown' <<<"$res"; then
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not tell whether $VERSION is published: $res"; exit 1
+          fi
+
       - name: Tags
         id: tags
         env:
@@ -103,13 +128,51 @@ jobs:
             echo EOF
           } >> "$GITHUB_OUTPUT"
 
+      - name: Image to try
+        # amd64 only, into this runner's Docker: started below, before any image is pushed.
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: trackhop:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image starts and answers
+        # On a data folder that belongs to root (a fresh bind mount): /health within a minute, the
+        # image's HEALTHCHECK healthy, /data given to the server's user, the command line, a stop
+        # under 10 s with the data saved, and a second start on the same folder.
+        run: |
+          data=$(mktemp -d) && sudo chown root:root "$data"
+          up() {
+            docker run -d --name trackhop-ci -p 8080:8080 --health-interval 2s --health-start-period 0s -v "$data:/data" trackhop:ci
+            for i in $(seq 1 60); do curl -sf http://127.0.0.1:8080/health > /dev/null && break; sleep 1; done
+            test "$(curl -sf http://127.0.0.1:8080/health)" = ok || { docker logs trackhop-ci; exit 1; }
+          }
+          up
+          for i in $(seq 1 30); do [ "$(docker inspect -f '{{.State.Health.Status}}' trackhop-ci)" = healthy ] && break; sleep 2; done
+          test "$(docker inspect -f '{{.State.Health.Status}}' trackhop-ci)" = healthy || { docker inspect -f '{{json .State.Health}}' trackhop-ci; exit 1; }
+          test "$(sudo stat -c %u "$data")" != 0
+          docker exec trackhop-ci trackhop status | tee cli.txt
+          grep -q "0 syncs" cli.txt
+          start=$(date +%s)
+          docker stop -t 10 trackhop-ci
+          test $(( $(date +%s) - start )) -lt 10
+          sudo test -s "$data/store.json"
+          docker rm trackhop-ci
+          up
+          docker logs trackhop-ci | tail -n 20
+          docker rm -f trackhop-ci
+
       - name: Image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: server/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ env.PUBLISH == 'true' }}
+          push: ${{ steps.out.outputs.new == 'true' }}
           tags: ${{ steps.tags.outputs.list }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -122,5 +185,5 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ env.DOCKERHUB_REPOSITORY }}
-          short-description: Beta. Keeps playlists in sync between music services, on your own server
+          short-description: Keeps playlists in sync between music services, on your own server
           readme-filepath: packaging/dockerhub/README.md

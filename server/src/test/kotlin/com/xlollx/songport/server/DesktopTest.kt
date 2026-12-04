@@ -29,6 +29,22 @@ class DesktopTest {
         assertFalse(Autostart.storePackage("/opt/trackhop/bin/Trackhop"))
     }
 
+    @Test fun theCommandLineJoinsTheUsersPathOnce() {
+        val reg = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\a;%USERPROFILE%\\bin\r\n\r\n"
+        val path = CommandLinePath.parse(reg)
+        assertEquals("C:\\a;%USERPROFILE%\\bin", path)
+        assertEquals("", CommandLinePath.parse("ERROR: The system was unable to find the specified registry key or value."))
+        val dir = "C:\\Users\\me\\AppData\\Local\\Trackhop"
+        val added = CommandLinePath.with(path, dir, true)
+        assertEquals("$path;$dir", added)
+        assertTrue(CommandLinePath.contains(added, dir.lowercase() + "\\"))
+        assertEquals(1, CommandLinePath.with(added, dir, true).split(';').count { it == dir })
+        assertEquals(path, CommandLinePath.with(added, dir, false))
+        assertEquals(dir, CommandLinePath.with("", dir, true))
+        assertTrue(CommandLinePath.managed("C:\\Users\\me\\scoop\\apps\\trackhop\\current\\Trackhop.exe"))
+        assertFalse(CommandLinePath.managed("C:\\Users\\me\\AppData\\Local\\Trackhop\\Trackhop.exe"))
+    }
+
     @Test fun theStorePackageOffersOnlyTheOfficialConnections() {
         installServerConnectors(officialOnly = true)
         val ids = com.xlollx.songport.providers.Providers.services().map { it.id }
@@ -77,5 +93,43 @@ class DesktopTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    @Test fun aPathNotReadWholeIsNeverWrittenBack() {
+        val reg = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\Users\\Jérôme\\AppData\\Roaming\\npm;C:\\tools\r\n"
+        assertEquals("C:\\Users\\Jérôme\\AppData\\Roaming\\npm;C:\\tools", CommandLinePath.readable(reg, 0))
+        // Read in the wrong code page: the accented letters did not survive.
+        assertNull(CommandLinePath.readable(reg.replace("é", "\uFFFD"), 0))
+        assertNull(CommandLinePath.readable("ERROR: The system was unable to find the specified registry key or value.", 1))
+        assertNull(CommandLinePath.readable("", 0))
+    }
+
+    @Test fun aSecondStartFindsTheDataFolderTaken() {
+        val dir = tmp.newFolder("desktop-data")
+        assertTrue(DesktopApp.lockDataDir(dir))
+        assertFalse(DesktopApp.lockDataDir(dir))
+        assertTrue(DesktopApp.lockDataDir(tmp.newFolder("another")))
+    }
+
+    @Test fun onGnomeTheClosedWindowIsMinimisedNotHidden() {
+        assertTrue(DesktopApp.trayMayBeInvisible(mapOf("XDG_CURRENT_DESKTOP" to "ubuntu:GNOME"), "Linux"))
+        assertTrue(DesktopApp.trayMayBeInvisible(mapOf("XDG_SESSION_TYPE" to "wayland"), "Linux"))
+        assertFalse(DesktopApp.trayMayBeInvisible(mapOf("XDG_CURRENT_DESKTOP" to "KDE", "XDG_SESSION_TYPE" to "x11"), "Linux"))
+        assertFalse(DesktopApp.trayMayBeInvisible(mapOf("XDG_CURRENT_DESKTOP" to "GNOME"), "Windows 11"))
+    }
+
+    @Test fun theLogTurnsOverMoreThanOnce() {
+        Log.reset()
+        val dir = tmp.newFolder("log")
+        Log.init(dir)
+        val log = File(dir, "songport.log")
+        val before = File(dir, "songport.log.1")
+        repeat(2) { turn ->
+            log.writeText("x".repeat((Log.MAX_FILE + 1).toInt()))
+            Log.add("test", "turn $turn")
+            assertTrue("turn $turn: ${log.length()}", log.length() < 1_000)
+            assertTrue(before.length() > Log.MAX_FILE)
+        }
+        Log.reset()
     }
 }

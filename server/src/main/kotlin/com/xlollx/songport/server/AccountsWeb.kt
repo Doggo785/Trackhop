@@ -70,7 +70,8 @@ internal fun Web.addressCard(p: CredentialsProvider): String {
     // The one that answered last, never a guess: nothing until one has.
     val now = p.addressAnswered(env)
     val via = if (away != null && now != null) """<p>${h(env.text(if (now == away) "account_via_away" else "account_via_home", now.removePrefix("https://").removePrefix("http://")))}</p>""" else ""
-    return """<form method="post" action="/connectors/${q(p.id)}/address" class="card">$via${awayField(away.orEmpty())}<p><button class="secondary">Save</button></p></form>"""
+    return """<form method="post" action="/connectors/${q(p.id)}/address" class="card">$via${awayField(away.orEmpty())}<p><button class="secondary">Save</button></p></form>""" +
+        if (away != null) """<form method="post" action="/connectors/${q(p.id)}/tryaddresses"><button class="secondary">${h(env.text("account_try_both"))}</button></form>""" else ""
 }
 
 // ------------------------------------------------------------------ Jellyfin Quick Connect
@@ -88,6 +89,7 @@ private fun quickConnectOf(p: MusicProvider): JellyfinProvider? = (p as? Jellyfi
 internal fun Web.quickConnectStart(r: Web.Req, p: MusicProvider) {
     val back = "/connectors/${q(p.id)}"
     val jf = quickConnectOf(p) ?: return send(r.ex, 404, errorPage(404))
+    internalAddressProblem(r.form["url"])?.let { return redirect(r.ex, "$back?err=${q(it)}") }
     val qc = runCatching { runBlocking { jf.quickConnectStart(env, r.form["url"].orEmpty()) } }
         .getOrElse { return redirect(r.ex, "$back?err=${q(it.message ?: it.javaClass.simpleName)}") }
     val token = quickConnects.put(p.id, qc)

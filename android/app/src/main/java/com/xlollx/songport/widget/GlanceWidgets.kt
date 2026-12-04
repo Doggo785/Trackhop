@@ -63,8 +63,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.text.DateFormat
-import java.util.Date
 
 /**
  * The home-screen widgets made with Glance, in the phone's own colours (Material You); a sync with
@@ -86,6 +84,7 @@ object Widgets {
             runCatching { OneSyncWidget().updateAll(app) }
             runCatching { SyncAllWidget().updateAll(app) }
         }
+        if (SyncState.running.value.isNotEmpty()) tick(app)
     }
 
     /** A sync as the widgets show it. */
@@ -95,32 +94,83 @@ object Widgets {
         /** The services, "Spotify → TIDAL": syncs of one playlist to several services share a name. */
         val route: String, val target: String,
         /** The connectors' ids, for their marks. */
-        val sourceId: String, val targetId: String)
+        val sourceId: String, val targetId: String,
+        /** The id of the multi sync this row stands for (its card is on [id], the sync of its source); null for a classic sync. */
+        val group: String? = null,
+        /** How far a running sync is, 0-100; null when it is not running or the step has no total yet (a bar with no end). */
+        val progress: Int? = null)
+
+    /** A widget this short (dp) drops its second line: a compact size must still read at a glance. */
+    fun compact(heightDp: Float): Boolean = heightDp < 110f
+
+    /** Where a multi sync stands: [place] of [total] services, the one running counting as not yet done; null before it starts. */
+    fun groupPercent(place: Int, total: Int): Int? =
+        if (place <= 0 || total <= 0) null else ((place - 1) * 100 / total).coerceIn(0, 99)
+
+    private var ticker: kotlinx.coroutines.Job? = null
+
+    /** While a sync runs, redraws the widgets every few seconds so their bars move; stops by itself when nothing runs. */
+    private fun tick(app: Context) {
+        if (ticker?.isActive == true) return
+        ticker = scope.launch {
+            while (SyncState.running.value.isNotEmpty()) {
+                kotlinx.coroutines.delay(4_000)
+                runCatching { SyncListWidget().updateAll(app) }
+                runCatching { OneSyncWidget().updateAll(app) }
+            }
+            runCatching { SyncListWidget().updateAll(app) }
+            runCatching { OneSyncWidget().updateAll(app) }
+            runCatching { SyncAllWidget().updateAll(app) }
+        }
+    }
+
+    /** The syncs the widgets list: the classic ones and one per multi sync (the sync of its source), as the Syncs tab does. */
+    fun listed(data: com.xlollx.songport.data.StoreData): List<SyncJob> =
+        com.xlollx.songport.ui.NwayUi.listedSyncs(data).filter { !it.twin }
 
     fun rows(ctx: Context): List<Row> {
         val data = Store.get(ctx).data
         val running = SyncState.running.value.keys
-        // A group of the user's own playlists is one card in the app; its syncs are not rows here either.
-        val grouped = com.xlollx.songport.ui.NwayUi.memberJobIds(data)
-        return data.syncs.filter { !it.twin && it.id !in grouped }.map { row(ctx, it, running) }
+        return listed(data).map { row(ctx, it, running) }
     }
 
     fun row(ctx: Context, job: SyncJob, running: Set<String> = SyncState.running.value.keys): Row {
         val data = Store.get(ctx).data
         val last = data.reports.firstOrNull { it.jobId == job.id && !it.partial }
-        val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
         val status = when {
-            job.id in running -> ctx.getString(R.string.widget_running)
+            job.id in running -> SyncState.running.value[job.id]?.percent?.let { ctx.getString(R.string.widget_running_percent, it) } ?: ctx.getString(R.string.widget_running)
             last == null -> ctx.getString(R.string.last_run_never)
             !last.ok -> ctx.getString(R.string.result_error, last.error)
-            else -> ctx.getString(R.string.widget_last, time.format(Date(last.startedEpoch)), ctx.getString(R.string.result_added_removed, last.added, last.removed))
+            else -> ctx.getString(R.string.widget_last, android.text.format.DateUtils.getRelativeTimeSpanString(last.startedEpoch, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS, android.text.format.DateUtils.FORMAT_ABBREV_RELATIVE), ctx.getString(R.string.result_added_removed, last.added, last.removed))
         }
         fun service(id: String) = com.xlollx.songport.providers.Providers.byId(id)?.familyName ?: id
         val from = job.radio?.station ?: service(job.source.provider)
         val to = service(job.target.provider)
-        return Row(job.id, job.name, CardLook.of(job, data.settings.cardAccent), status, last != null && !last.ok && job.id !in running, job.id in running,
+        val group = com.xlollx.songport.shared.Nway.anchored(data, job)
+        if (group != null) {
+            // A multi sync: it runs as a whole, and shows where the run stands ("TIDAL · 2 of 6").
+            val members = com.xlollx.songport.shared.Nway.members(data.jobs, group.id).let { all ->
+                com.xlollx.songport.shared.NwayRun.sourceFirst(all, com.xlollx.songport.shared.Nway.source(group, all)?.down?.id)
+            }
+            val run = com.xlollx.songport.shared.NwayRun.of(members, SyncState.running.value, SyncState.batchOf(group.id))
+            val text = run?.let {
+                val name = it.now?.let { n -> com.xlollx.songport.ui.nwayMemberLabel(ctx, n.member.playlist.provider, n.member.playlist.playlistId) }
+                when {
+                    name != null && it.place > 0 -> ctx.getString(R.string.nway_run_place, name, it.place, it.total)
+                    name != null -> name
+                    it.place > 0 -> ctx.getString(R.string.nway_run_services, it.place, it.total)
+                    else -> ctx.getString(R.string.widget_running)
+                }
+            }
+            return Row(job.id, group.name.ifBlank { job.name }, CardLook.of(job, data.settings.cardAccent, widgetStyleKey(data.settings)), text ?: status, text == null && last != null && !last.ok, run != null,
+                (last?.reviewTracks?.size ?: 0) + (last?.unmatched?.size ?: 0), members.joinToString(" → ") { service(it.playlist.provider) }, to,
+                members.firstOrNull()?.playlist?.provider ?: job.target.provider, members.getOrNull(1)?.playlist?.provider ?: job.target.provider, group.id,
+                run?.let { groupPercent(it.place, it.total) })
+        }
+        return Row(job.id, job.name, CardLook.of(job, data.settings.cardAccent, widgetStyleKey(data.settings)), status, last != null && !last.ok && job.id !in running, job.id in running,
             (last?.reviewTracks?.size ?: 0) + (last?.unmatched?.size ?: 0), "$from → $to", to,
-            job.source.provider, job.target.provider)
+            job.source.provider, job.target.provider, null,
+            if (job.id in running) SyncState.running.value[job.id]?.percent else null)
     }
 
     internal val JOB = ActionParameters.Key<String>("job")
@@ -130,7 +180,10 @@ object Widgets {
 /** ▶ on a widget: runs that sync (or all of them), as the app's own button does. */
 class RunSyncAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        Scheduler.runNow(context, parameters[Widgets.JOB] ?: SyncWorker.ALL)
+        val job = parameters[Widgets.JOB]
+        // A multi sync's ▶ runs the whole group, as Sync now on its card does.
+        val group = job?.let { id -> Store.get(context).job(id)?.let { com.xlollx.songport.shared.Nway.anchored(Store.get(context).data, it) } }
+        if (group != null) com.xlollx.songport.ui.NwayUi.run(context, group) else Scheduler.runNow(context, job ?: SyncWorker.ALL)
         Widgets.refresh(context)
     }
 }
@@ -182,16 +235,39 @@ private fun CardSurface(look: CardLook?, base: ColorProvider, corner: Int, modif
     }
 }
 
+/** The bar of a running sync: its fraction, or a bar with no end while the step has no total. */
+@Composable
+private fun RunBar(r: Widgets.Row, look: CardLook?) {
+    if (!r.running) return
+    val color = look?.let { dayNight(it.light, it.dark) } ?: GlanceTheme.colors.primary
+    val track = GlanceTheme.colors.onSurfaceVariant
+    Spacer(GlanceModifier.height(4.dp))
+    if (r.progress != null) androidx.glance.appwidget.LinearProgressIndicator(r.progress / 100f, GlanceModifier.fillMaxWidth(), color = color, backgroundColor = track)
+    else androidx.glance.appwidget.LinearProgressIndicator(GlanceModifier.fillMaxWidth(), color = color, backgroundColor = track)
+}
+
 private fun openApp(ctx: Context) = actionStartActivity(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 
-/** Opens the app on the Syncs tab, scrolled to [jobId]'s card, which lights up for a moment. */
-private fun openSync(ctx: Context, jobId: String) = actionStartActivity(
-    Intent(ctx, MainActivity::class.java)
-        // One address per sync: otherwise the system keeps a single pending intent for every row.
-        .setData(android.net.Uri.parse("trackhop://sync/" + android.net.Uri.encode(jobId)))
-        .putExtra(MainActivity.EXTRA_FOCUS_JOB, jobId)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-)
+/** What a tap on a widget's sync row sends to MainActivity: by id only, never by name (syncs of different kinds share names). */
+object WidgetTap {
+    /** [uri] makes each row's pending intent distinct; [jobId] is the id of the card to scroll to and light up. */
+    data class Target(val uri: String, val jobId: String)
+
+    /** A classic sync by its own id; a multi sync by its group id (its card is on the anchor sync [jobId]). */
+    fun of(jobId: String, groupId: String?): Target =
+        if (groupId != null) Target("trackhop://group/" + java.net.URLEncoder.encode(groupId, "UTF-8"), jobId)
+        else Target("trackhop://sync/" + java.net.URLEncoder.encode(jobId, "UTF-8"), jobId)
+}
+
+/** Opens the app on the Syncs tab, scrolled to the row's card, which lights up for a moment. */
+private fun openSync(ctx: Context, r: Widgets.Row) = WidgetTap.of(r.id, r.group).let { t ->
+    actionStartActivity(
+        Intent(ctx, MainActivity::class.java)
+            .setData(android.net.Uri.parse(t.uri))
+            .putExtra(MainActivity.EXTRA_FOCUS_JOB, t.jobId)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+    )
+}
 
 /** The pair of service marks, source then target, as on the sync cards. */
 @Composable
@@ -207,12 +283,13 @@ class SyncListWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val rows = Widgets.rows(context)
-        provideContent { GlanceTheme { SyncList(rows) } }
+        provideContent { GlanceTheme(colors = widgetColors(context) ?: GlanceTheme.colors) { SyncList(rows) } }
     }
 
     @Composable
     private fun SyncList(rows: List<Widgets.Row>) {
         val ctx = LocalContext.current
+        val short = Widgets.compact(LocalSize.current.height.value)
         Column(GlanceModifier.fillMaxSize().cornerRadius(24.dp).background(GlanceTheme.colors.widgetBackground).padding(12.dp)) {
             Row(GlanceModifier.fillMaxWidth().clickable(openApp(ctx)), verticalAlignment = Alignment.CenterVertically) {
                 Text(ctx.getString(R.string.app_name), GlanceModifier.defaultWeight(),
@@ -225,13 +302,14 @@ class SyncListWidget : GlanceAppWidget() {
             } else LazyColumn {
                 items(rows, itemId = { it.id.hashCode().toLong() }) { r ->
                     Column(GlanceModifier.fillMaxWidth().padding(bottom = 6.dp)) {
-                        CardSurface(r.look, GlanceTheme.colors.secondaryContainer, 16, GlanceModifier.fillMaxWidth().clickable(openSync(ctx, r.id))) {
+                        CardSurface(r.look, GlanceTheme.colors.secondaryContainer, 16, GlanceModifier.fillMaxWidth().clickable(openSync(ctx, r))) {
                           Row(GlanceModifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Marks(r, 26)
                             Spacer(GlanceModifier.width(10.dp))
                             Column(GlanceModifier.defaultWeight()) {
                                 Text(r.name, maxLines = 1, style = TextStyle(color = GlanceTheme.colors.onSecondaryContainer, fontSize = 14.sp, fontWeight = FontWeight.Medium))
-                                Text(r.status, maxLines = 1, style = TextStyle(color = if (r.failed) red else GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp))
+                                if (!short) Text(r.status, maxLines = 1, style = TextStyle(color = if (r.failed) red else GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp))
+                                RunBar(r, r.look)
                             }
                             Spacer(GlanceModifier.width(8.dp))
                             RunButton(r.id, 34, r.look)
@@ -258,7 +336,7 @@ class OneSyncWidget : GlanceAppWidget() {
         provideContent {
             val chosen = currentState<Preferences>()[Widgets.CHOSEN]
             val job = chosen?.let { Store.get(context).job(it) }
-            GlanceTheme { One(job?.let { Widgets.row(context, it) }, job) }
+            GlanceTheme(colors = widgetColors(context) ?: GlanceTheme.colors) { One(job?.let { Widgets.row(context, it) }, job) }
         }
     }
 
@@ -266,7 +344,8 @@ class OneSyncWidget : GlanceAppWidget() {
     private fun One(r: Widgets.Row?, job: SyncJob?) {
         val ctx = LocalContext.current
         val wide = LocalSize.current.width >= 200.dp
-        CardSurface(r?.look, GlanceTheme.colors.widgetBackground, 24, GlanceModifier.fillMaxSize().clickable(if (r != null) openSync(ctx, r.id) else openApp(ctx)), fill = true) {
+        val short = Widgets.compact(LocalSize.current.height.value)
+        CardSurface(r?.look, GlanceTheme.colors.widgetBackground, 24, GlanceModifier.fillMaxSize().clickable(if (r != null) openSync(ctx, r) else openApp(ctx)), fill = true) {
           Column(GlanceModifier.fillMaxSize().padding(14.dp)) {
             if (r == null || job == null) {
                 Text(ctx.getString(R.string.widget_sync_gone), style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 13.sp))
@@ -280,10 +359,11 @@ class OneSyncWidget : GlanceAppWidget() {
                 RunButton(r.id, 40, r.look)
             }
             Spacer(GlanceModifier.height(6.dp))
-            if (wide) Text(r.route, maxLines = 1,
+            if (wide && !short) Text(r.route, maxLines = 1,
                 style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp))
             Text(r.status, maxLines = 2, style = TextStyle(color = if (r.failed) red else GlanceTheme.colors.onSurface, fontSize = 13.sp))
-            if (r.toCheck > 0) Text(ctx.resources.getQuantityString(R.plurals.widget_to_check, r.toCheck, r.toCheck), maxLines = 1,
+            RunBar(r, r.look)
+            if (r.toCheck > 0 && !short) Text(ctx.resources.getQuantityString(R.plurals.widget_to_check, r.toCheck, r.toCheck), maxLines = 1,
                 style = TextStyle(color = GlanceTheme.colors.tertiary, fontSize = 12.sp, fontWeight = FontWeight.Medium))
           }
         }
@@ -307,7 +387,7 @@ class SyncAllWidget : GlanceAppWidget() {
     override val sizeMode = SizeMode.Responsive(setOf(DpSize(48.dp, 48.dp), DpSize(110.dp, 48.dp)))
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        provideContent { GlanceTheme { Tile() } }
+        provideContent { GlanceTheme(colors = widgetColors(context) ?: GlanceTheme.colors) { Tile() } }
     }
 
     @Composable
@@ -334,3 +414,26 @@ class SyncAllWidget : GlanceAppWidget() {
 class SyncAllWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = SyncAllWidget()
 }
+
+/**
+ * The widgets' colours in the style chosen for them (Settings: the app's style, or the one "Apply to: Widgets"
+ * gave them), light and dark; the phone's own (Material You) for the default style.
+ */
+internal fun widgetColors(ctx: Context): androidx.glance.color.ColorProviders? =
+    widgetSpec(com.xlollx.songport.data.Store.get(ctx).data.settings).takeIf { it !== com.xlollx.songport.ui.ThemeStyle.Default }
+        ?.let { androidx.glance.material3.ColorProviders(light = it.light, dark = it.dark) }
+
+/**
+ * Off for 2.3: the widgets don't wear the styles well yet, so they keep the default look and the
+ * "Use <style>?" dialog offers no Widgets choice. TODO(next window): finish the styled widgets and
+ * turn this on (the dialog's chips, widgetSpec and widgetStyleKey follow it).
+ */
+const val WIDGETS_FOLLOW_STYLE = false
+
+/** The style key the widgets wear: the one applied to them, else the app's (Default while [WIDGETS_FOLLOW_STYLE] is off). */
+internal fun widgetStyleKey(settings: com.xlollx.songport.data.Settings): String =
+    if (WIDGETS_FOLLOW_STYLE) settings.widgetStyle ?: settings.themeStyle else com.xlollx.songport.ui.ThemeStyle.Default.key
+
+/** The style the widgets wear ([widgetStyleKey]). */
+internal fun widgetSpec(settings: com.xlollx.songport.data.Settings): com.xlollx.songport.ui.ThemeSpec =
+    com.xlollx.songport.ui.ThemeStyle.of(widgetStyleKey(settings))

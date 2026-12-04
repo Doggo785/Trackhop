@@ -54,7 +54,8 @@ object Html {
         val glyph = com.xlollx.songport.providers.ServiceMarks.pathData(serviceId)?.let { """<svg viewBox="0 0 24 24"><path fill="#fff" d="$it"/></svg>""" }
             ?: when (serviceId) {
                 "csv" -> """<svg viewBox="0 0 24 24"><path fill="#fff" d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>"""
-                "subsonic", "koel" -> """<svg viewBox="0 0 24 24"><path fill="#fff" d="M20 13H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1zM7 19c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zM20 3H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1V4c0-.55-.45-1-1-1zM7 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>"""
+                "ibroadcast" -> """<svg viewBox="0 0 24 24"><path fill="#fff" d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>"""
+                "subsonic", "koel", "funkwhale", "synology" -> """<svg viewBox="0 0 24 24"><path fill="#fff" d="M20 13H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1zM7 19c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zM20 3H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1V4c0-.55-.45-1-1-1zM7 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>"""
                 // A radio station's service (one per station) and Shazam's (2.2).
                 "radio" -> """<svg viewBox="0 0 24 24"><path fill="#fff" d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12c0 1.1.89 2 2 2h16c1.11 0 2-.9 2-2V8c0-1.11-.89-2-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg>"""
                 "shazam" -> """<svg viewBox="0 0 24 24"><path fill="#fff" d="${com.xlollx.songport.providers.ServiceMarks.SHAZAM}"/></svg>"""
@@ -76,7 +77,12 @@ object Html {
 
     /** The style attribute that gives a card a sync's colour, or "" for the default look. */
     fun jobStyle(key: String?): String = (JOB_COLORS[key] ?: customColor(key)?.let { it to forDark(it) })
-        ?.let { (light, dark) -> """ style="--job:$light;--job-dark:$dark"""" } ?: ""
+        ?.let { (light, dark) ->
+            // --ja/--ji: the style's accent and text colour (Tones), light and dark; --job: the colour itself.
+            val style = Look.current.get() ?: Look.DEFAULT
+            val (a, i) = Tones.translate(light, style, false); val (ad, id) = Tones.translate(light, style, true)
+            """ style="--job:$light;--job-dark:$dark;--ja:$a;--ji:$i;--jad:$ad;--jid:$id""""
+        } ?: ""
 
     /** A colour of the user's own, "#RRGGBB" as the app stores it; null for anything else. */
     fun customColor(key: String?): String? = key?.trim()?.uppercase()?.takeIf { Regex("#[0-9A-F]{6}").matches(it) }
@@ -135,8 +141,10 @@ object Html {
         banner: String = "",
         /** The home page's two columns: a wider page on a wide screen. */
         wide: Boolean = false,
+        /** The style's attributes (Look.attrs), or "". */
+        look: String = "",
     ): String = """<!doctype html>
-<html lang="en"${if (theme == "light" || theme == "dark") " data-theme=\"$theme\"" else ""}><head><meta charset="utf-8">
+<html lang="en"${if (theme == "light" || theme == "dark") " data-theme=\"$theme\"" else ""}$look><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#141218">
 ${refreshSeconds?.let { """<noscript><meta http-equiv="refresh" content="$it"></noscript>""" } ?: ""}
@@ -190,7 +198,7 @@ setTimeout(watch,30000)})()</script>"""
      * soft cards, pill buttons, and the brand "beam" (the same stops as Brand.beam and the site's
      * --beam) behind the header and the home page's hero.
      */
-    const val CSS = """
+    private const val BASE_CSS = """
 :root{--bg:#fbf8ff;--surface:#f6f2fc;--surface-2:#eae6f1;--line:#cbc4d1;--ink:#1c1b22;--ink-2:#49454f;--ink-3:#6e6878;--accent:#5b3fd9;--accent-ink:#fff;--accent-2:#e6deff;--accent-2-ink:#1b0062;--link:#4c32c4;--ok:#1b7f4b;--err:#b3261e;--radius:20px;color-scheme:light}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#141218;--surface:#1d1b20;--surface-2:#2b2930;--line:#49454f;--ink:#e6e1ea;--ink-2:#cac4d0;--ink-3:#948f99;--accent:#c8bfff;--accent-ink:#2b0a9a;--accent-2:#4327c0;--accent-2-ink:#e6deff;--link:#c8bfff;--ok:#7dd8a3;--err:#ffb4ab;color-scheme:dark}}
 :root[data-theme=dark]{--bg:#141218;--surface:#1d1b20;--surface-2:#2b2930;--line:#49454f;--ink:#e6e1ea;--ink-2:#cac4d0;--ink-3:#948f99;--accent:#c8bfff;--accent-ink:#2b0a9a;--accent-2:#4327c0;--accent-2-ink:#e6deff;--link:#c8bfff;--ok:#7dd8a3;--err:#ffb4ab;color-scheme:dark}
@@ -215,9 +223,10 @@ h1{font-size:26px;margin:8px 0 16px;letter-spacing:-.01em}
 h2{font-size:18px;margin:24px 0 8px}
 h3{margin:0 0 4px;font-size:16px}
 .card{background:var(--surface);border-radius:var(--radius);padding:16px 18px;margin:0 0 12px}
-.card[style*="--job"]{background:color-mix(in srgb,var(--job) 12%,var(--surface));box-shadow:inset 4px 0 0 var(--job)}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .card[style*="--job"]{background:color-mix(in srgb,var(--job-dark) 12%,var(--surface));box-shadow:inset 4px 0 0 var(--job-dark)}}
-:root[data-theme=dark] .card[style*="--job"]{background:color-mix(in srgb,var(--job-dark) 12%,var(--surface));box-shadow:inset 4px 0 0 var(--job-dark)}
+.card[style*="--job"]{background:color-mix(in srgb,var(--ja,var(--job)) 12%,var(--surface));box-shadow:inset 4px 0 0 var(--ja,var(--job))}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .card[style*="--job"]{background:color-mix(in srgb,var(--jad,var(--job-dark)) 12%,var(--surface));box-shadow:inset 4px 0 0 var(--jad,var(--job-dark))}}
+:root[data-theme=dark] .card[style*="--job"]{background:color-mix(in srgb,var(--jad,var(--job-dark)) 12%,var(--surface));box-shadow:inset 4px 0 0 var(--jad,var(--job-dark))}
+html:not([data-style])[data-fill=off] .card[style*="--job"]{background:var(--surface)}
 .hero{border-radius:28px;padding:20px 22px;margin:0 0 16px;color:#fff;position:relative;overflow:hidden;
  background:linear-gradient(12deg,#000 0%,#2a0000 50%,#400000 66%,#421aff 70%,#59ffff 80%,#fff 100%)}
 .hero::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,#000,#990000);mix-blend-mode:screen;pointer-events:none}
@@ -303,4 +312,7 @@ svg.activity .axis{stroke:var(--line);stroke-width:1}
 svg.activity .tick{fill:var(--ink-3);font-size:10px}
 @media (max-width:560px){h1{font-size:22px}.top{padding:10px 12px}.top>.support{position:absolute;top:14px;right:12px}}
 """
+
+    /** The base stylesheet and the five styles (LookCss). */
+    val CSS: String by lazy { BASE_CSS + LookCss.CSS }
 }

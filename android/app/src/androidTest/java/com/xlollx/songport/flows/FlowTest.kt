@@ -243,7 +243,24 @@ abstract class FlowTest {
     protected fun waitText(text: String, ms: Long = 15_000, substring: Boolean = false) =
         waitFor("text \"$text\"", ms) { compose.onAllNodesWithText(text, substring = substring, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
 
-    /** A tile of the editor's source or target row, which scrolls sideways: off screen on a phone, the row goes to it first. */
+    /**
+     * [text] in a list that may hold it below the fold (a lazy list makes only what shows, and notices
+     * above it push it down): the lists on screen go to it while waiting.
+     */
+    protected fun waitListed(text: String, ms: Long = 15_000) {
+        val end = System.currentTimeMillis() + ms
+        val scrollers = androidx.compose.ui.test.hasScrollToNodeAction()
+        while (true) {
+            compose.onAllNodes(scrollers).fetchSemanticsNodes().indices.forEach { i ->
+                runCatching { compose.onAllNodes(scrollers)[i].performScrollToNode(hasText(text)) }
+            }
+            compose.waitForIdle()
+            if (exists(text)) return
+            if (System.currentTimeMillis() > end) throw AssertionError("Timed out after $ms ms waiting for \"$text\" in a list")
+            Thread.sleep(200)
+        }
+    }
+
     /**
      * The sync editor's source picker: the Source card's playlist field opens its sheet, where the
      * services' marks, the link, Shazam and the radio are.
@@ -440,23 +457,66 @@ abstract class FlowTest {
 
     /**
      * performScrollTo leaves a node at the bottom edge of its scroller, which on the tabs runs under
-     * the glass bar (the bar would get the tap): the scroller moves it up above the bar.
+     * the glass bar (the bar would get the tap), or under a floating button at the end of the page
+     * (Accounts' "Add connector", Syncs' "New sync": the button would get it): the scroller moves it up
+     * above them. The pages leave room below their last item for that.
      */
     protected fun clearOfBottomBar(n: SemanticsNodeInteraction) {
-        val node = runCatching { n.fetchSemanticsNode() }.getOrNull() ?: return
+        // Moved above the bar, the node can land under a floating button: looked at again until clear.
+        repeat(3) { if (!clearOfBottomBarOnce(n)) return }
+    }
+
+    /** One move of [clearOfBottomBar]; false when nothing lies over the node or the page did not move. */
+    private fun clearOfBottomBarOnce(n: SemanticsNodeInteraction): Boolean {
+        val node = runCatching { n.fetchSemanticsNode() }.getOrNull() ?: return false
         val root = topOf(node).id
         val tabs = compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).fetchSemanticsNodes().filter { topOf(it).id == root }
-        if (tabs.any { it.id == node.id }) return
-        // On its side (and on a tablet) the tabs are a rail at the left: nothing lies over the end of the page.
-        if (tabs.map { it.boundsInRoot.top }.distinct().size > 1) return
-        val top = tabs.minOfOrNull { it.boundsInRoot.top } ?: return
-        if (node.boundsInRoot.bottom <= top) return
+        if (tabs.any { it.id == node.id }) return false
         var p = node.parent
         while (p != null && !p.config.contains(SemanticsActions.ScrollBy)) p = p.parent
-        val scroll = p?.config?.getOrNull(SemanticsActions.ScrollBy)?.action ?: return
-        val dy = node.boundsInRoot.bottom - top + 24 * app.resources.displayMetrics.density
+        val scroller = p ?: return false
+        val scroll = scroller.config.getOrNull(SemanticsActions.ScrollBy)?.action ?: return false
+        val box = node.boundsInRoot
+        // On its side (and on a tablet) the tabs are a rail at the left: nothing lies over the end of the page.
+        val barTop = tabs.takeIf { t -> t.map { it.boundsInRoot.top }.distinct().size == 1 }?.minOfOrNull { it.boundsInRoot.top }?.takeIf { box.bottom > it }
+        // A floating button: something to tap outside the scroller, over the node down to its lower edge
+        // (not a sheet's scrim, which lies under the whole page; a button centred on the same line counts).
+        val page = scroller.boundsInRoot
+        val floating = compose.onAllNodes(hasClickAction()).fetchSemanticsNodes().filter { f ->
+            val b = f.boundsInRoot
+            topOf(f).id == root && f.id != node.id && !inside(f, scroller) && !inside(node, f) &&
+                b.overlaps(box) && b.bottom >= box.bottom && b.center.y >= box.center.y &&
+                !(b.left <= page.left && b.top <= page.top && b.right >= page.right && b.bottom >= page.bottom)
+        }.map { it.boundsInRoot.top }
+        val top = (listOfNotNull(barTop) + floating).minOrNull() ?: return false
+        val dy = box.bottom - top + 24 * app.resources.displayMetrics.density
         compose.runOnIdle { scroll(0f, dy) }
         compose.waitForIdle()
+        return runCatching { n.fetchSemanticsNode().boundsInRoot }.getOrNull()?.let { it != box } ?: false
+    }
+
+    /** Whether [n] is [outer] or lies within it. */
+    private fun inside(n: SemanticsNode, outer: SemanticsNode): Boolean {
+        var a: SemanticsNode? = n
+        while (a != null) { if (a.id == outer.id) return true; a = a.parent }
+        return false
+    }
+
+    /** The sync list's ⋮ on its status line, opened: what the cards show, select syncs, cards or tiles. */
+    protected fun syncsMenu() {
+        waitFor("the list's menu") { compose.onAllNodes(androidx.compose.ui.test.hasTestTag(com.xlollx.songport.ui.SYNCS_MENU_TAG)).fetchSemanticsNodes().isNotEmpty() }
+        tap(compose.onAllNodes(androidx.compose.ui.test.hasTestTag(com.xlollx.songport.ui.SYNCS_MENU_TAG)).onFirst(), "the list's menu")
+        compose.waitForIdle()
+    }
+
+    /** The sync list's search field, opened by its magnifier when it is not there already (it is in the bar on a low window). */
+    protected fun openSyncSearch() {
+        val field = androidx.compose.ui.test.hasTestTag(com.xlollx.songport.ui.SYNC_SEARCH_TAG)
+        if (compose.onAllNodes(field).fetchSemanticsNodes().isEmpty()) {
+            waitFor("the magnifier") { compose.onAllNodes(androidx.compose.ui.test.hasTestTag(com.xlollx.songport.ui.SYNC_SEARCH_OPEN_TAG)).fetchSemanticsNodes().isNotEmpty() }
+            tap(compose.onAllNodes(androidx.compose.ui.test.hasTestTag(com.xlollx.songport.ui.SYNC_SEARCH_OPEN_TAG)).onFirst(), "the magnifier")
+        }
+        waitFor("the search field") { compose.onAllNodes(field).fetchSemanticsNodes().isNotEmpty() }
     }
 
     /** Where the pinned Sync-all pill's background ends (its fade included), in root pixels; null while it is not pinned. */
@@ -540,6 +600,19 @@ abstract class FlowTest {
                         shell("mkdir -p /sdcard/ui-test-failures")
                         shell("screencap -p /sdcard/ui-test-failures/$name.png")
                     }
+                    runCatching {
+                        // Is the app still being drawn, and do coroutines still switch threads? (a UI that never catches up with its state)
+                        val t0 = android.os.SystemClock.uptimeMillis()
+                        val frame = java.util.concurrent.CountDownLatch(1)
+                        var frameAt = -1L
+                        instr.runOnMainSync { android.view.Choreographer.getInstance().postFrameCallback { frameAt = android.os.SystemClock.uptimeMillis() - t0; frame.countDown() } }
+                        frame.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        val io = kotlinx.coroutines.runBlocking { val t = android.os.SystemClock.uptimeMillis(); kotlinx.coroutines.withTimeoutOrNull(5_000) { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { } }; android.os.SystemClock.uptimeMillis() - t }
+                        // The lifecycle monitor answers on the main thread only.
+                        var stages = emptyList<Stage>()
+                        instr.runOnMainSync { stages = Stage.values().filter { st -> ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(st).isNotEmpty() } }
+                        Log.e("UiFlowProbe", "$name: next frame after ${frameAt} ms, IO round trip ${io} ms, activities in stages $stages, focus ${resumed()?.hasWindowFocus()}")
+                    }.onFailure { Log.e("UiFlowProbe", "probe failed", it) }
                     runCatching {
                         // Where the app's own threads are: a request or a lock that never returns shows here.
                         Thread.getAllStackTraces().filter { (t, st) -> st.any { it.className.startsWith("com.xlollx.songport") && !it.className.contains(".flows.") } }

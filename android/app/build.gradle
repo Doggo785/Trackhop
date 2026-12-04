@@ -63,8 +63,8 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         minSdk 26
         targetSdk 36
-        versionCode 185
-        versionName "2.2.7"
+        versionCode 186
+        versionName "2.3.0"
 
         buildConfigField "String", "SPOTIFY_CLIENT_ID", "\"${spotifyClientId}\""
         buildConfigField "String", "TIDAL_CLIENT_ID", "\"${tidalClientId}\""
@@ -123,13 +123,23 @@ android {
     // Shared sources: full's for fdroid, the stores' common part (BuiltIn, texts, manifest) for the three store
     // builds, and Gemini Nano real (src/mlkit) or empty (src/nomlkit). appgallery's own update stub is
     // in src/appgallery.
+    // The self-update (download, check and install the GitHub release's APK) is the full build's alone
+    // (the selfupdate source set: code, texts and the install permissions); fdroid gets the no-op twin, since
+    // F-Droid updates it, and the store builds have neither (FlavorGatingTest).
     sourceSets {
         fdroid {
-            java.srcDirs += ['src/full/java', 'src/nomlkit/java']
+            java.srcDirs += ['src/full/java', 'src/nomlkit/java', 'src/noselfupdate/java']
             res.srcDirs += ['src/full/res']
             manifest.srcFile 'src/full/AndroidManifest.xml'
         }
-        full { java.srcDirs += ['src/mlkit/java'] }
+        full {
+            java.srcDirs += ['src/mlkit/java', 'src/selfupdate/java']
+            res.srcDirs += ['src/selfupdate/res']
+        }
+        // A flavor has one manifest (fdroid shares full's): the permissions come with the full variants'.
+        fullDebug { manifest.srcFile 'src/selfupdate/AndroidManifest.xml' }
+        fullPreview { manifest.srcFile 'src/selfupdate/AndroidManifest.xml' }
+        fullRelease { manifest.srcFile 'src/selfupdate/AndroidManifest.xml' }
         play {
             java.srcDirs += ['src/storeCommon/java', 'src/mlkit/java']
             res.srcDirs += ['src/storeCommon/res']
@@ -206,6 +216,8 @@ android {
         unitTests.returnDefaultValues = true
         // A failed test prints its message and cause in the CI log, not only its line number.
         unitTests.all { test ->
+            // No lookups in Deezer's and MusicBrainz's catalogues from the tests (see IsrcOracle.enabled).
+            test.systemProperty 'trackhop.catalogLookups', 'off'
             test.testLogging {
                 events "failed"
                 exceptionFormat "full"

@@ -4,7 +4,7 @@ bridge: false
 # Trackhop Desktop (Windows, macOS, Linux)
 
 > Out of beta since 0.8.1. Keep a copy of the data folder (or save the set-up from *Tools › Backup &
-> restore*) and [report](reporting-a-problem) what goes wrong. The unofficial connectors stay an alpha.
+> restore*) and [report](reporting-a-problem) what goes wrong. The unofficial connectors stay experimental.
 
 The same sync engine as the Android app, as a program on your computer, with nothing else to
 install: no Docker, no Java. It runs in the background with an icon next to the clock, shows its
@@ -50,9 +50,11 @@ signed with a paid certificate, as is usual for open-source projects. Choose *Mo
 *Run anyway*. The files are built by GitHub from this repository's code, in the
 [Desktop workflow](https://github.com/xlollx/Trackhop/actions/workflows/desktop.yml).
 
-To update, install the newer file over the old one: your syncs and sign-ins stay. Trackhop says when a
-new version is out (**Settings › Updates**, where it can be turned off); installed from a store or a
-package manager, that updates it instead.
+To update, quit Trackhop first (tray icon › *Quit Trackhop*), then install the newer file over the
+old one: your syncs and sign-ins stay. A Trackhop left running keeps its files in use, and Windows
+then replaces them only at the next restart. Trackhop says when a new version is out
+(**Settings › Updates**, where it can be turned off); installed from a store or a package manager,
+that updates it instead (Chocolatey and Scoop ask a running Trackhop to quit first).
 
 ### macOS
 
@@ -91,17 +93,19 @@ Chocolatey), that store updates Trackhop and the notice stays off.
 The icon next to the clock has **Open Trackhop**, **Open in the browser**, **Start with the
 computer** (it then starts hidden when you sign in, and scheduled syncs keep running) and **Quit**.
 Starting Trackhop again while it runs just brings its window up. Some Linux desktops (GNOME without the *AppIndicator*
-extension) have no icons there: use **Quit Trackhop** at the bottom of the page instead.
+extension) have no icons there: use **Quit Trackhop** at the bottom of the page instead. On GNOME and
+in Wayland sessions, closing the window minimises it to the dock rather than hiding it, so it can
+always be brought back.
 
 Only this computer can reach the page: it listens on `127.0.0.1` and asks for no password.
 
 ## Services
 
-As on the [server](docker#services): Spotify, YouTube and TIDAL with your own key, Deezer with your
-own app (it wants an `https` redirect); Navidrome and other Subsonic servers, Jellyfin, Emby, Plex;
+As on the [server](docker#services): Spotify, YouTube and TIDAL with your own key, Deezer only with an app
+id you already have (it wants an `https` redirect); Navidrome and other Subsonic servers, Jellyfin, Emby, Plex;
 Last.fm (a source, and a target for loved tracks) and ListenBrainz as a source; SoundCloud, NetEase
 Cloud Music, QQ Music and Anghami public links; CSV files; YouTube Music, Spotify and Deezer with
-pasted cookies, and LiveOne, Anghami and Qobuz (unofficial, beta). Amazon Music and Apple Music
+pasted cookies, and LiveOne and Qobuz (unofficial), and Anghami (unofficial, preview). Amazon Music and Apple Music
 are not there: they need the service's web player running inside the app, which only the phone
 app has.
 
@@ -118,7 +122,7 @@ Music and Anghami links) use the installer or the ZIP.
 **Your own key.** Register this redirect with the service: `http://127.0.0.1:8642/callback`
 (Spotify and Google both accept plain `http` for `127.0.0.1`). The service's page in Trackhop
 shows the exact address and the steps; for YouTube, every click and every Google error are in
-[YouTube Music with your own Google key](youtube-google-key).
+[YouTube Music with your own Google key](youtube-google-key) (with a [guided version in Google Cloud Shell](https://console.cloud.google.com/?cloudshell=true&cloudshell_git_repo=https://github.com/xlollx/trackhop&cloudshell_tutorial=cloudshell/youtube-google-key.md&cloudshell_workspace=cloudshell)). If Google answers "Access blocked: has not completed the Google verification process", add your own Gmail under *Google Auth Platform › Audience › Test users* (Google's Personal mode needs no test user).
 
 ## Notifications
 
@@ -128,7 +132,7 @@ set up each one: [Notifications](docker#notifications), the same as on Docker.
 
 ## Command line
 
-Desktop comes with `trackhop-cli`, to run syncs, read their results and add or remove tracks from a
+Desktop comes with a command line (`trackhop` with the .deb, Scoop, Chocolatey, the Microsoft Store and Homebrew, `trackhop-cli` elsewhere), to run syncs, read their results and add or remove tracks from a
 terminal, a script or Task Scheduler while Trackhop is running: `trackhop-cli run --all --wait`.
 Where it is and every command: [the trackhop command](cli). It also lets an AI assistant (Claude Desktop, Claude Code…) use Trackhop through MCP: [how](cli#with-an-ai-assistant-mcp).
 
@@ -146,9 +150,38 @@ the page under *Log*.
 `SONGPORT_PORT` if another program already uses port 8642 (then register the new address with the
 services), or `SONGPORT_DATA` for another data folder. A password does not apply here.
 
+## Start from scratch
+
+*Settings → Start from scratch* deletes everything Trackhop keeps on this computer and starts it empty,
+as on the first day: syncs and their history, settings, every sign-in and key, saved matches, the
+playlist files you added, the log. It asks first: the page lists what goes, offers to download a
+`.trackhop` backup (syncs and settings; sign-ins are not in it), and wants the word `RESET` typed and a
+box ticked. Then Trackhop closes; open it again.
+
+It touches only Trackhop's data folder (see *Where things are*). Not deleted: your playlists on the
+services, the backup or wanted-songs folders you chose, the program itself. A data folder that is not
+named for Trackhop is refused (a mistaken `SONGPORT_DATA` cannot make it empty your Documents).
+From a terminal: `trackhop-cli reset --yes` (`--backup file.trackhop` saves the set-up first), from
+this computer only.
+
 ## Remove it
 
-Windows: *Settings → Apps → Trackhop → Uninstall*. Linux: `sudo apt remove trackhop`. The data
-folder stays: delete it too to remove everything.
+The program and its data are separate: removing the program keeps your syncs and sign-ins, so a
+later install picks up where you left off. To remove everything, remove the program, then the data
+(or use *Start from scratch* first, which deletes the data and leaves nothing to find later).
+
+| | Remove the program | Remove the data too |
+|---|---|---|
+| Windows (installer) | *Settings → Apps → Trackhop → Uninstall* | delete `%APPDATA%\Trackhop`, or run [`remove-trackhop-data.ps1`](https://github.com/xlollx/Trackhop/blob/main/packaging/uninstall/remove-trackhop-data.ps1) |
+| Windows (Chocolatey) | `choco uninstall trackhop` | the same |
+| Linux (.deb) | `sudo apt remove trackhop` | `sudo env TRACKHOP_PURGE_DATA=yes apt purge trackhop` removes `~/.local/share/trackhop` of each user; a plain `apt purge` keeps it and says so |
+| Linux (snap) | `sudo snap remove trackhop` (keeps a snapshot for a month; `--purge` for none) | included: the snap's data goes with it |
+| Linux (.tar.gz) | delete the `Trackhop` folder | `rm -r ~/.local/share/trackhop`, or [`remove-trackhop-data.sh`](https://github.com/xlollx/Trackhop/blob/main/packaging/uninstall/remove-trackhop-data.sh) |
+| macOS | drag *Trackhop* from *Applications* to the Bin | `~/Library/Application Support/Trackhop`, or [`remove-trackhop-data.sh`](https://github.com/xlollx/Trackhop/blob/main/packaging/uninstall/remove-trackhop-data.sh) |
+
+The scripts print what they will delete, ask you to type `DELETE`, and touch that one folder only
+(plus, on Windows and Linux, the "start with the computer" entry). Quit Trackhop first.
+With Docker: `docker rm -f trackhop`, then remove the volume (`docker volume rm trackhop-data`, or
+the folder you mounted): [Docker](docker#remove-it).
 
 [Back to the guide](./)

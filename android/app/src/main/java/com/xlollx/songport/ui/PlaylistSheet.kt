@@ -301,7 +301,7 @@ internal val PickerSheetMargin = 16.dp
 @Composable
 internal fun ColumnScope.PlaylistRows(
     items: List<Playlist>?, error: String?, provider: MusicProvider?, selectedId: String?, onPick: (Playlist) -> Unit,
-    recentIds: List<String> = emptyList(), onRetry: (() -> Unit)? = null, onSignIn: (() -> Unit)? = null,
+    recentIds: List<String> = emptyList(), onRetry: (() -> Unit)? = null, onSignIn: (() -> Unit)? = null, signInLabel: Int = R.string.sign_in_again,
     first: (LazyListScope.() -> Unit)? = null,
     header: (@Composable () -> Unit)? = null, other: (@Composable () -> Unit)? = null, fill: Boolean = true,
     /** [error] is the connection's (no internet, too slow): said calmly, with Try again, and no sign-in offered. */
@@ -385,7 +385,7 @@ internal fun ColumnScope.PlaylistRows(
                     Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(28.dp))
                     Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (onSignIn != null) FilledTonalButton(onClick = onSignIn) { Text(stringResource(R.string.sign_in_again)) }
+                        if (onSignIn != null) FilledTonalButton(onClick = onSignIn) { Text(stringResource(signInLabel)) }
                         if (onRetry != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.artists_retry)) }
                     }
                 }
@@ -449,7 +449,7 @@ private fun PlaylistRow(p: Playlist, provider: MusicProvider?, selected: Boolean
     // The heart is on the picture here, not in the name.
     val name = playlistDisplayName(p.id, p.name, provider?.id).removePrefix("\u2665 ")
     // What a list of a service without playlists is (Last.fm's loved, recent, most played).
-    val note = p.description.takeIf { provider?.serviceId == com.xlollx.songport.providers.LastFmProvider.SERVICE && it.isNotBlank() }
+    val note = p.description.takeIf { provider?.serviceId in com.xlollx.songport.providers.AudioscrobblerProvider.SERVICES && it.isNotBlank() }
     val count = p.trackCount.takeIf { it >= 0 }?.let { stringResource(R.string.tracks_count, it) }
     PickerRow(name, onClick, modifier, subtitle = listOfNotNull(note, count).joinToString("\n"), selected = selected) {
         PlaylistThumb(p.name.ifBlank { name }, p.id, 48.dp, imageUrl = p.imageUrl)

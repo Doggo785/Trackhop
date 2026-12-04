@@ -56,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,7 +79,7 @@ import com.xlollx.songport.BuildConfig
 import com.xlollx.songport.R
 import kotlinx.coroutines.launch
 
-private const val PAGES = 3
+private const val PAGES = 4
 
 /**
  * First start, in three pages: what Trackhop does (the services it joins), the three moves, and how
@@ -92,11 +93,12 @@ fun OnboardingScreen(onDone: () -> Unit, onTour: () -> Unit = onDone, onConnect:
     val scope = rememberCoroutineScope()
     val last = pager.currentPage == PAGES - 1
     Surface(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().themePage()) {
             HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth()) { page ->
                 when (page) {
                     0 -> WelcomePage()
-                    1 -> StepsPage()
+                    1 -> StylePage()
+                    2 -> StepsPage()
                     else -> TrustPage()
                 }
             }
@@ -106,16 +108,16 @@ fun OnboardingScreen(onDone: () -> Unit, onTour: () -> Unit = onDone, onConnect:
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(Modifier.weight(1f)) {
-                    if (!last) TextButton(onClick = onDone, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.onboarding_skip)) }
+                    if (!last) TextButton(onClick = onDone, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.onboarding_skip), color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     // The end of the welcome offers the guided first sync, once; Start goes straight in.
                     else TextButton(onClick = onTour, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.tour_offer)) }
                 }
                 Dots(pager.currentPage)
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                     if (last) {
-                        Button(onClick = onConnect, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.onboarding_connect_first), textAlign = TextAlign.Center) }
+                        Button(onClick = onConnect, modifier = Modifier.heightIn(min = 48.dp).themeAction(androidx.compose.material3.ButtonDefaults.shape), colors = themedButtonColors()) { Text(stringResource(R.string.onboarding_connect_first), textAlign = TextAlign.Center) }
                     } else {
-                        Button(onClick = { scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Button(onClick = { scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } }, modifier = Modifier.heightIn(min = 48.dp).themeAction(androidx.compose.material3.ButtonDefaults.shape), colors = themedButtonColors()) {
                             Text(stringResource(R.string.onboarding_next))
                             Spacer(Modifier.width(6.dp))
                             Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp))
@@ -178,6 +180,7 @@ private fun WelcomePage() {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Hero {
             BrandTile(88.dp)
+            BrandWordmark(36.dp, color = Color.White)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -195,7 +198,7 @@ private fun WelcomePage() {
     }
 }
 
-/** Page 2: connect, create, let it run, as three linked steps. */
+/** Page 3: connect, create, let it run, as three linked steps. */
 @Composable
 private fun StepsPage() {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -217,7 +220,50 @@ private fun StepsPage() {
     }
 }
 
-/** Page 3: logins stay on the phone; why the app is free. */
+/**
+ * Page 2, in the welcome only (an update never shows it): the look, the current one chosen, so
+ * Next never waits on a choice. Each tap applies at once: the welcome redraws in it. Light, dark or
+ * the phone's own below.
+ */
+@Composable
+private fun StylePage() {
+    val store = com.xlollx.songport.data.Store.get(LocalContext.current)
+    val settings = store.state.collectAsState().value.settings
+    // Walnut: the title on the wood band, as every page's header (and under the status bar's light icons).
+    val wood = themeWoodBrush()
+    val ink = onWood()
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Column(
+            Modifier.fillMaxWidth()
+                .then(if (wood != null) Modifier.clip(RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)).background(wood) else Modifier)
+                .statusBarsPadding().padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = if (wood != null) 20.dp else 0.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(stringResource(R.string.onboarding_style_title), style = MaterialTheme.typography.headlineLarge, color = ink ?: MaterialTheme.colorScheme.onSurface, modifier = Modifier.semantics { heading() })
+            Text(stringResource(R.string.onboarding_style_text), style = MaterialTheme.typography.bodyLarge, color = LocalThemeLook.current.tokens.wood?.on2?.takeIf { ink != null } ?: MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Column(readable().padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            StyleChoiceList(settings.themeStyle, onSelect = { k -> store.updateSettings { it.copy(themeStyle = k) } })
+            val mode = ThemeMode.of(settings.themeMode)
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ThemeMode.entries.forEach { m ->
+                    androidx.compose.material3.FilterChip(
+                        selected = m == mode, onClick = { store.updateSettings { it.copy(themeMode = m.name) } },
+                        shape = CircleShape, colors = themedChipColors(), modifier = Modifier.weight(1f),
+                        label = {
+                            Text(
+                                stringResource(when (m) { ThemeMode.SYSTEM -> R.string.settings_theme_system; ThemeMode.LIGHT -> R.string.settings_theme_light; ThemeMode.DARK -> R.string.settings_theme_dark }),
+                                maxLines = 1, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
+                            )
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Page 4: logins stay on the phone; why the app is free. */
 @Composable
 private fun TrustPage() {
     val ctx = LocalContext.current

@@ -82,6 +82,11 @@ internal fun timed(job: SyncJob, b: JsonObject): SyncJob {
     return Timing.apply(job, minutes, at ?: job.at, chosen)
 }
 
+/** A new sync that mirrors a Spotify-made playlist or a chart follows its new versions, unless the request said otherwise. */
+internal fun autoFollows(job: SyncJob): SyncJob =
+    if (job.mirrorRemovals && !job.archive && !job.followsChanges && job.linkedJobId == null && job.radio == null &&
+        com.xlollx.songport.sync.ChangingPlaylists.autoFollows(job.source.provider.substringBefore('@'), job.source.playlistId)) job.copy(followsChanges = true) else job
+
 /** [job] with what [b] says of the changes: "changes" (add, mirror, archive) and "follows", or the GET's own booleans. */
 internal fun changed(job: SyncJob, b: JsonObject): SyncJob {
     val mode = b.text("changes")?.lowercase() ?: when {
@@ -118,6 +123,7 @@ internal fun matching(job: SyncJob, b: JsonObject): SyncJob {
     p.flag("sameAlbum")?.let { policy = policy.copy(sameAlbum = it) }
     p.flag("studioOnly")?.let { policy = policy.copy(studioOnly = it) }
     p.flag("artistNamesCanDiffer")?.let { policy = policy.copy(artistsMayDiffer = it) }
+    p.flag("explicitOnly")?.let { policy = policy.copy(explicitOnly = it) }
     return j.copy(policy = policy)
 }
 
@@ -129,8 +135,16 @@ internal fun Web.linked(job: SyncJob, b: JsonObject): SyncJob {
     return com.xlollx.songport.sync.Schedules.link(job, s)
 }
 
-/** [job] with "copyRatings" (true/false) from [b], when it says it. */
-private fun ratings(job: SyncJob, b: JsonObject): SyncJob = b.flag("copyRatings")?.let { job.copy(copyRatings = it) } ?: job
+/** [job] with "copyRatings" and "copyComputedRatings" (true/false) from [b], when it says them; the second needs the first. */
+private fun ratings(job: SyncJob, b: JsonObject): SyncJob {
+    var j = b.flag("copyCover")?.let { job.copy(copyCover = it) } ?: job
+    j = b.flag("copyRatings")?.let { j.copy(copyRatings = it, copyComputedRatings = j.copyComputedRatings && it) } ?: j
+    b.flag("copyComputedRatings")?.let { on ->
+        if (on && !j.copyRatings && b.flag("copyRatings") == null) throw IllegalArgumentException("copyComputedRatings goes with copyRatings: send \"copyRatings\": true too.")
+        j = j.copy(copyComputedRatings = on && j.copyRatings)
+    }
+    return j
+}
 
 /** [job] with the colour in [b]: a name of the palette, "#RRGGBB", or null/"" for none. */
 internal fun coloured(job: SyncJob, b: JsonObject): SyncJob {
@@ -366,7 +380,7 @@ private fun Web.createSyncFromApi(b: JsonObject, json: (Int, JsonElement) -> Uni
     }.getOrElse { return if (it is IllegalArgumentException) error(400, it.message ?: "Wrong request.") else error(502, it.message ?: it.javaClass.simpleName) }
     val job = runCatching {
         val base = SyncJob(id = givenId ?: UUID.randomUUID().toString(), name = b.text("name") ?: chosen.third, source = chosen.first, target = chosen.second)
-        grouped(coloured(matched(matching(ratings(changed(linked(timed(base, b), b), b), b), b), b), b), b, env.store.data.settings.labels).let { j -> b.flag("enabled")?.let { j.copy(enabled = it) } ?: j }
+        grouped(coloured(matched(matching(ratings(changed(linked(timed(base, b), b), b).let { j -> if ((b.flag("follows") ?: b.flag("followsChanges")) == null) autoFollows(j) else j }, b), b), b), b), b, env.store.data.settings.labels).let { j -> b.flag("enabled")?.let { j.copy(enabled = it) } ?: j }
             .let { j -> pairing(j, b.flag("twoWay"), b.flag("twoWayRemovals")) }
     }.getOrElse { return error(400, it.message ?: "Wrong request.") }
     val warning = conflictWarning(job)
@@ -397,6 +411,8 @@ private fun Web.preview(job: SyncJob, json: (Int, JsonElement) -> Unit, error: (
         put("toCheck", buildJsonArray { plan.uncertain.forEach { add(review(it)) } })
         put("removalsNeedConfirmation", plan.removalsNeedConfirmation)
         put("targetShrunkFrom", plan.targetShrunkFrom)
+        // The target's server changed its library (all or part of the playlist gone): run with anyway=true to rebuild it in the source's order.
+        put("libraryChanged", plan.targetEmptied)
         put("notes", buildJsonArray { plan.notes.forEach { add(it) } })
     })
 }
@@ -495,5 +511,6 @@ internal fun matched(job: SyncJob, b: JsonObject): SyncJob {
     m.flag("sameAlbum")?.let { p = p.copy(sameAlbum = it) }
     m.flag("studioOnly")?.let { p = p.copy(studioOnly = it) }
     m.flag("artistNamesCanDiffer")?.let { p = p.copy(artistsMayDiffer = it) }
+    m.flag("explicitOnly")?.let { p = p.copy(explicitOnly = it) }
     return job.copy(policy = p)
 }

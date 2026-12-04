@@ -3,10 +3,13 @@ package com.xlollx.songport.server
 import com.sun.net.httpserver.HttpExchange
 import com.xlollx.songport.providers.Providers
 import com.xlollx.songport.server.Html.h
-import com.xlollx.songport.sync.MusicBrainz
 import com.xlollx.songport.sync.Wanted
+import com.xlollx.songport.sync.WantedBuy
+import com.xlollx.songport.sync.WantedFolder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -17,12 +20,12 @@ import java.time.ZoneId
 /**
  * "Missing on my server" ([Wanted]) on the page (Tools) and in the API: the tracks of the user's
  * streaming playlists that their own server lacks, one per line, by album or not, ticked when got,
- * downloaded as JSON, CSV, M3U, text or Lidarr's Custom List.
+ * downloaded as JSON, CSV, simple CSV, M3U, text or Lidarr's Custom List.
  */
 internal fun Web.wantedList(query: Map<String, String>, withGot: Boolean): List<Wanted.Want> {
     val since = query["since"]?.takeIf { it.isNotBlank() }?.let { Wanted.parseSince(it) ?: throw IllegalArgumentException("\"since\" is a date (2026-11-01), a span back (24h, 7d, 2w) or epoch milliseconds.") } ?: 0
     val scope = Wanted.Scope.of(query["scope"]) ?: throw IllegalArgumentException("\"scope\" is servers (the default: Missing on my server) or all (the songs not found on every service).")
-    return Wanted.list(env.store.data, { MusicBrainz.known(env, it) }, Wanted.Filter(query["sync"], query["service"], since, withGot, scope, query["on"]))
+    return Wanted.list(env, env.store.data, Wanted.Filter(query["sync"], query["service"], since, withGot, scope, query["on"]))
 }
 
 /**
@@ -36,13 +39,24 @@ internal fun Web.wantedToFilePlaylist(query: Map<String, String>, name: String?)
     return pl to list.size
 }
 
+/** Why [folder] cannot take the list's files (the page's and the API's checks), or null when it can. */
+internal fun Web.wantedFolderProblem(folder: String): String? {
+    if (!env.may(Permissions.FOLDERS)) return "Folders on the server are not turned on for you: ask the admin."
+    return backupFolderProblem(folder) ?: WantedFolderServer.folderProblem(folder)
+}
+
 /** GET /api/v1/wanted (the list, in a format) and POST /api/v1/wanted/got (tick or untick entries). */
 internal fun Web.apiWanted(ex: HttpExchange, method: String, rest: List<String>, query: Map<String, String>, json: (Int, JsonElement) -> Unit, error: (Int, String) -> Unit): Boolean {
     when {
         rest == listOf("wanted") && method == "GET" -> {
-            val format = Wanted.Format.of(query["format"]) ?: return true.also { error(400, "\"format\" is json, csv, m3u, text or lidarr.") }
+            val format = Wanted.Format.of(query["format"]) ?: return true.also { error(400, "\"format\" is json, csv, simple, m3u, text or lidarr.") }
             val list = runCatching { wantedList(query, query["all"] == "true") }.getOrElse { return true.also { _ -> error(400, it.message ?: "Wrong request.") } }
-            if (format != Wanted.Format.JSON) return true.also { send(ex, 200, format.encode(list), format.mime) }
+            if (format != Wanted.Format.JSON) return true.also {
+                val out = kotlinx.coroutines.runBlocking { format.export(env, list) }
+                // Lidarr reads the body alone: how many artists stay out (no MusicBrainz id) is said beside it.
+                if (format == Wanted.Format.LIDARR) ex.responseHeaders.add("X-Artists-Left-Out", out.leftOut.toString())
+                send(ex, 200, out.text, format.mime)
+            }
             json(200, buildJsonObject {
                 put("count", list.size)
                 if (query["group"] == "album") put("albums", JsonArray(Wanted.albums(list).map { a ->
@@ -60,25 +74,47 @@ internal fun Web.apiWanted(ex: HttpExchange, method: String, rest: List<String>,
                 put("count", n)
             })
         }
+        // The phone's own missing list ("Send to my Trackhop server"): replaces what the app sent before, merged into the list like any entry.
+        rest == listOf("wanted", "import") && method == "POST" -> {
+            val b = apiJson(ex) ?: return true.also { error(400, "Send JSON (at most 2 MB): {\"tracks\": [{\"title\", \"artists\": [], \"album\"?, \"durationMs\"?, \"isrc\"?}]}.") }
+            val arr = b["tracks"] as? JsonArray ?: return true.also { error(400, "\"tracks\" is the list of missing tracks: [{\"title\", \"artists\": [..]}].") }
+            if (arr.size > Wanted.MAX_IMPORT) return true.also { error(413, "Too many tracks: at most ${Wanted.MAX_IMPORT} at a time.") }
+            val tracks = arr.mapNotNull { e ->
+                val o = e as? JsonObject ?: return@mapNotNull null
+                val title = o.text("title") ?: return@mapNotNull null
+                val artists = (o["artists"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { a -> a.isNotEmpty() } } ?: listOfNotNull(o.text("artist"))
+                com.xlollx.songport.model.Track(id = "import", title = title, artists = artists, album = o.text("album").orEmpty(), durationMs = (o["durationMs"] as? JsonPrimitive)?.longOrNull ?: 0, isrc = o.text("isrc"))
+            }
+            val origin = Wanted.originOf(b.text("device"))
+            val kept = Wanted.importFrom(env.store, origin, tracks)
+            WantedFolderServer.run(env)
+            // Whether it goes into a folder here: the app says where it went, or that one is to be chosen on this page.
+            val folder = env.store.data.settings.wantedFolder.isNotBlank() && env.may(Permissions.FOLDERS)
+            json(200, buildJsonObject { put("origin", origin); put("received", arr.size); put("kept", kept); put("folder", folder) })
+        }
         rest == listOf("wanted", "got") && method == "POST" -> {
             val b = apiJson(ex) ?: return true.also { error(400, "Send JSON: {\"ids\": [...], \"got\": true}.") }
             val ids = (b["ids"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: return true.also { error(400, "\"ids\" is the list of entry ids (GET /api/v1/wanted).") }
-            json(200, buildJsonObject { put("changed", Wanted.mark(env.store, ids, b.flag("got") ?: true)) })
+            val changed = Wanted.mark(env.store, ids, b.flag("got") ?: true)
+            if (changed > 0) WantedFolderServer.run(env)
+            json(200, buildJsonObject { put("changed", changed) })
         }
         else -> return false
     }
     return true
 }
 
-private val WANTED_FORMATS = listOf(Wanted.Format.CSV to "CSV", Wanted.Format.M3U to "M3U", Wanted.Format.TEXT to "Text", Wanted.Format.JSON to "JSON", Wanted.Format.LIDARR to "Lidarr list")
+private val WANTED_FORMATS = listOf(Wanted.Format.CSV to "CSV", Wanted.Format.SIMPLE_CSV to "Simple CSV", Wanted.Format.M3U to "M3U", Wanted.Format.TEXT to "Text", Wanted.Format.JSON to "JSON", Wanted.Format.LIDARR to "Lidarr list")
 
 /** Tools › Missing on my server. */
 internal fun Web.wantedPage(r: Web.Req) {
     val title = "Missing on my server"
+    if (r.method == "POST" && r.form["action"] == "folder") return wantedFolderSave(r)
     if (r.method == "POST") {
         val ids = r.rawForm.filter { it.first == "id" }.map { it.second }
         val got = r.form["action"] != "untick"
         val n = Wanted.mark(env.store, ids, got)
+        if (n > 0) WantedFolderServer.run(env)
         val back = "/tools/wanted?" + listOfNotNull(r.form["view"]?.let { "view=${q(it)}" }, r.form["all"]?.let { "all=${q(it)}" }, r.form["sync"]?.takeIf { it.isNotEmpty() }?.let { "sync=${q(it)}" }).joinToString("&")
         return redirect(r.ex, "$back&ok=${q(if (got) "$n ticked: got them." else "$n back on the list.")}")
     }
@@ -86,16 +122,19 @@ internal fun Web.wantedPage(r: Web.Req) {
     val list = runCatching { wantedList(r.query, all) }.getOrElse { return redirect(r.ex, "/tools/wanted?err=${q(it.message ?: "Wrong request.")}") }
     r.query["format"]?.let { f ->
         val format = Wanted.Format.of(f) ?: Wanted.Format.CSV
-        val name = if (format == Wanted.Format.LIDARR) "missing-on-my-server-lidarr.json" else "missing-on-my-server.${format.ext}"
-        return attachment(r, name, format.encode(list), format.mime)
+        val name = when (format) { Wanted.Format.LIDARR -> "missing-on-my-server-lidarr.json"; Wanted.Format.SIMPLE_CSV -> "missing-on-my-server-simple.csv"; else -> "missing-on-my-server.${format.ext}" }
+        val out = kotlinx.coroutines.runBlocking { format.export(env, list) }
+        if (format == Wanted.Format.LIDARR) r.ex.responseHeaders.add("X-Artists-Left-Out", out.leftOut.toString())
+        return attachment(r, name, out.text, format.mime)
     }
     val byAlbum = r.query["view"] == "albums"
     val sync = r.query["sync"].orEmpty()
     val servers = env.store.data.jobs.filter { Wanted.isServer(it.target.provider) }
     val body = StringBuilder(notice(r))
     body.append("""<div class="card"><p class="muted">The tracks of your playlists that your own server (Navidrome, Jellyfin, Emby, Plex, Lyrion, Mopidy) does not have yet: what your syncs to it could not find, each once. Tick what you got: it leaves the list. Nothing is downloaded or bought here.</p>""")
-    if (servers.isEmpty()) {
+    if (servers.isEmpty() && env.store.data.wantedImports.isEmpty()) {
         body.append("""<p>None of your syncs goes to your own server yet.</p></div>""")
+        body.append(wantedFolderCard())
         return send(r.ex, 200, page(title, body.toString()))
     }
     // The choices are links (GET): the filter is part of the address, so a download keeps it.
@@ -112,13 +151,15 @@ internal fun Web.wantedPage(r: Web.Req) {
     body.append(when {
         all -> """<a href="${h(link(showAll = false))}">Hide ticked ones ($ticked)</a>"""
         ticked > 0 -> """<a href="${h(link(showAll = true))}">Show ticked ones too ($ticked)</a>"""
-        else -> """<span class="muted" title="Nothing is ticked as got yet">Show ticked ones too (0)</span>"""
+        else -> """<span class="muted">Show ticked ones too (0): nothing is ticked yet. Tick a song once you got it and it shows up here.</span>"""
     })
     body.append("""</p><p class="muted">Download: ${WANTED_FORMATS.joinToString(" · ") { (f, label) -> """<a href="${h(link(format = f.name.lowercase()))}" download>$label</a>""" }}</p>""")
+    if (env.may(Permissions.FOLDERS)) body.append("""<p><a href="#folder"><b>Send this list to a folder on your server</b></a> <span class="muted">· the list can be saved automatically in the format you want (CSV, M3U, text, JSON, Lidarr) into a folder you choose, so tools like Lidarr can read it.</span></p>""")
     Api.listKey(env)?.takeIf { env.may(Permissions.API) }?.let { key ->
-        body.append("""<p class="muted">Lidarr: Settings › Import Lists › Custom List, List URL <code>${h(env.baseUrl.trimEnd('/'))}/api/v1/wanted?format=lidarr&amp;key=$key</code> (this key opens this list only; a new API token changes it). Lidarr adds the artists whose MusicBrainz id is known.</p>""")
+        body.append("""<p class="muted">Lidarr: Settings › Import Lists › Custom List, List URL <code>${h(env.baseUrl.trimEnd('/'))}/api/v1/wanted?format=lidarr&amp;key=$key</code> (this key opens this list only; a new API token changes it). Lidarr adds the artists whose MusicBrainz id is known (by the tracks' ISRCs, or found by their exact name).</p>""")
     }
     body.append("</div>")
+    body.append(wantedFolderCard())
     body.append("""<p class="muted">The songs not found on every service, not only your server: <a href="/tools/notfound">Songs not found</a>.</p>""")
     if (list.isEmpty()) {
         body.append("""<div class="card ok">Nothing missing${if (all) "" else " (or you got it all)"}.</div>""")
@@ -130,7 +171,10 @@ internal fun Web.wantedPage(r: Web.Req) {
     val tick = r.query["tick"].orEmpty()
     val tickedAlbum = if (byAlbum && tick.isNotEmpty() && tick != "all") Wanted.albums(list).firstOrNull { a -> a.wants.any { it.id == tick } } else null
     fun ticked(w: Wanted.Want) = !w.got && (tick == "all" || tickedAlbum?.wants?.contains(w) == true)
-    fun row(w: Wanted.Want, withAlbum: Boolean): String {
+    val loc = java.util.Locale.getDefault().let { WantedBuy.qobuzLocale(it.language, it.country) }
+    // Plain search links to the stores, in the browser: no affiliate parameter, nothing sent from here.
+    fun buy(bandcamp: String, qobuz: String) = """<span class="muted">Buy on <a href="${h(bandcamp)}" target="_blank" rel="noopener noreferrer">Bandcamp</a> · <a href="${h(qobuz)}" target="_blank" rel="noopener noreferrer">Qobuz</a></span>"""
+    fun row(w: Wanted.Want, withAlbum: Boolean, withBuy: Boolean = true): String {
         val from = w.syncs.joinToString(", ") { h(it.syncName) }
         val services = w.syncs.map { it.source }.distinct().joinToString(", ") { Providers.byId(it)?.label(env) ?: it }
         val bits = listOfNotNull(
@@ -140,6 +184,7 @@ internal fun Web.wantedPage(r: Web.Req) {
             w.recordingMbid?.let { """<a href="https://musicbrainz.org/recording/$it">MusicBrainz</a>""" },
             "from ${h(services)} ($from)",
             "since ${Instant.ofEpochMilli(w.firstSeen).atZone(zone).toLocalDate()}",
+            buy(WantedBuy.bandcamp(w), WantedBuy.qobuz(w, loc)).takeIf { withBuy },
         )
         return """<label class="check"><input type="checkbox" form="wanted" name="id" value="${h(w.id)}"${if (w.got) " disabled" else if (ticked(w)) " checked" else ""}> <span><b>${h(w.artistLine)}</b> — ${h(w.title)}${if (w.got) " ✓" else ""}<br><span class="muted">${bits.joinToString(" · ")}</span></span></label>"""
     }
@@ -153,7 +198,8 @@ internal fun Web.wantedPage(r: Web.Req) {
         val open = a.wants.filter { !it.got }
         val pick = if (open.size > 1) """ <a href="${h(link(tick = open.first().id))}#album-$i" class="muted">All</a>""" else ""
         body.append("""<div class="card" id="album-$i"><h3>${h(a.artist)} — ${if (a.album.isBlank()) "<span class=\"muted\">no album</span>" else h(a.album)} <span class="muted">${a.wants.size}</span>$pick</h3>""")
-        a.wants.forEach { body.append(row(it, withAlbum = false)) }
+        if (a.album.isNotBlank()) body.append("<p>${buy(WantedBuy.bandcamp(a.artist, a.album, album = true), WantedBuy.qobuz(a.artist, a.album, loc))}</p>")
+        a.wants.forEach { body.append(row(it, withAlbum = false, withBuy = a.album.isBlank())) }
         body.append("</div>")
     } else {
         body.append("""<div class="card">""")
@@ -185,12 +231,14 @@ internal fun Web.notFoundPage(r: Web.Req) {
     }
     val services = Wanted.missingOn(env.store.data)
     val on = r.query["on"].orEmpty().takeIf { s -> services.any { it.first == s } }.orEmpty()
-    val list = Wanted.list(env.store.data, { MusicBrainz.known(env, it) }, Wanted.Filter(scope = Wanted.Scope.ALL, on = on.ifEmpty { null }))
+    val list = Wanted.list(env, env.store.data, Wanted.Filter(scope = Wanted.Scope.ALL, on = on.ifEmpty { null }))
     fun label(id: String) = Providers.all().firstOrNull { it.serviceId == id }?.displayName ?: id
     r.query["format"]?.let { f ->
         val format = Wanted.Format.of(f) ?: Wanted.Format.CSV
         val base = if (on.isEmpty()) "songs-not-found" else "songs-not-found-on-$on"
-        return attachment(r, if (format == Wanted.Format.LIDARR) "$base-lidarr.json" else "$base.${format.ext}", format.encode(list), format.mime)
+        val out = kotlinx.coroutines.runBlocking { format.export(env, list) }
+        if (format == Wanted.Format.LIDARR) r.ex.responseHeaders.add("X-Artists-Left-Out", out.leftOut.toString())
+        return attachment(r, when (format) { Wanted.Format.LIDARR -> "$base-lidarr.json"; Wanted.Format.SIMPLE_CSV -> "$base-simple.csv"; else -> "$base.${format.ext}" }, out.text, format.mime)
     }
     val body = StringBuilder(notice(r))
     body.append("""<div class="card"><p class="muted">The songs your syncs' last runs could not find, on every service, each once. Download them, or save them as a File playlist and sync it to any other service. For your own server's list, with ticks and Lidarr, see <a href="/tools/wanted">Missing on my server</a>.</p>""")
@@ -212,4 +260,38 @@ internal fun Web.notFoundPage(r: Web.Req) {
     }
     body.append("</div>")
     send(r.ex, 200, page(title, body.toString()))
+}
+
+private val FOLDER_LABELS = mapOf(Wanted.Format.CSV to "CSV", Wanted.Format.SIMPLE_CSV to "Simple CSV", Wanted.Format.M3U to "M3U", Wanted.Format.TEXT to "Text", Wanted.Format.JSON to "JSON", Wanted.Format.LIDARR to "Lidarr list")
+
+/** "Also save to a folder": the folder, the formats and one file per sync. Only for who may use folders on the server. */
+private fun Web.wantedFolderCard(): String {
+    if (!env.may(Permissions.FOLDERS)) return ""
+    val s = env.store.data.settings
+    val on = WantedFolder.parseFormats(s.wantedFolderFormats)
+    val problem = WantedFolderServer.problem(env)
+    return buildString {
+        append("""<form method="post" action="/tools/wanted" class="card" id="folder"><input type="hidden" name="action" value="folder"><h3>Also save to a folder</h3>""")
+        append("""<p class="muted">After every sync that changes the list (and when Trackhop starts), the list is written to this folder of the server, to import it more easily: <code>trackhop-missing.csv</code>, <code>trackhop-missing-simple.csv</code>, <code>.m3u</code>, <code>.txt</code>, <code>.json</code> and <code>trackhop-missing-lidarr.json</code>. A file Trackhop did not make is never overwritten. ${if (edition == Html.Edition.DESKTOP) "" else "With Docker, mount a volume for it (<code>- /srv/music-lists:/lists</code>) and write <code>/lists</code> here. "}Leave it empty to stop.</p>""")
+        if (problem != null) append("""<p class="err" role="alert">${h(problem)}</p>""")
+        append("""<label>Folder</label><input type="text" name="folder" value="${h(s.wantedFolder)}" placeholder="/lists">""")
+        append("<label>Formats</label>")
+        WantedFolder.FORMATS.forEach { f -> append("""<label class="check inline"><input type="checkbox" name="format" value="${f.name.lowercase()}"${if (f in on) " checked" else ""}> ${h(FOLDER_LABELS.getValue(f))}</label>""") }
+        append("""<label class="check"><input type="checkbox" name="persync"${if (s.wantedFolderPerSync) " checked" else ""}> One file per sync too (<code>trackhop-missing-sync-NAME.csv</code>…)</label>""")
+        append("""<p><button>Save</button></p></form>""")
+    }
+}
+
+/** Saves the "Also save to a folder" form, then writes the files once. */
+private fun Web.wantedFolderSave(r: Web.Req) {
+    if (!env.may(Permissions.FOLDERS)) return send(r.ex, 403, page("Missing on my server", NOT_ALLOWED))
+    val folder = r.form["folder"].orEmpty().trim()
+    val formats = WantedFolder.formatsString(WantedFolder.parseFormats(r.rawForm.filter { it.first == "format" }.joinToString(",") { it.second }))
+    if (folder.isNotEmpty()) {
+        wantedFolderProblem(folder)?.let { return redirect(r.ex, "/tools/wanted?err=${q(it)}#folder") }
+        if (formats.isEmpty()) return redirect(r.ex, "/tools/wanted?err=${q("Tick at least one format.")}#folder")
+    }
+    env.store.updateSettings { it.copy(wantedFolder = folder, wantedFolderFormats = formats.ifEmpty { it.wantedFolderFormats }, wantedFolderPerSync = r.form["persync"] != null) }
+    WantedFolderServer.run(env)
+    redirect(r.ex, "/tools/wanted?ok=${q(if (folder.isEmpty()) "Saved: the list is no longer written to a folder." else "Saved: the list is written to $folder.")}#folder")
 }

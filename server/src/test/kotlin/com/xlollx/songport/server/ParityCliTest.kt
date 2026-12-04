@@ -1,11 +1,13 @@
 package com.xlollx.songport.server
 
+import com.xlollx.songport.sync.Discogs
 import com.sun.net.httpserver.HttpServer
 import com.xlollx.songport.model.PlaylistRef
 import com.xlollx.songport.model.SyncJob
 import com.xlollx.songport.providers.LocalFilesProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -85,6 +87,20 @@ class ParityCliTest {
         assertEquals(1, cli("tofix", "use", "7").code)
     }
 
+    @Test fun savedMatchesExportAsCsv() {
+        env.store.update { it.copy(matchCache = mapOf("spotify:s2>deezer" to "d2"), ignoredTracks = setOf("spotify:s1>deezer")) }
+        val shown = cli("export-matches")
+        assertEquals(shown.toString(), 0, shown.code)
+        assertTrue(shown.out, shown.out.startsWith("kind,source_service,source_id,") && shown.out.contains("s2") && shown.out.contains("ignored"))
+        val only = cli("export-matches", "--kind", "ignored", "--to", "deezer")
+        assertTrue(only.out, only.out.contains("s1") && !only.out.contains("s2"))
+        val file = java.io.File(tmp.root, "matches.csv")
+        assertTrue(cli("export-matches", file.path, "--search", "none-such").out.contains("Saved"))
+        assertEquals(1, file.readLines().size)
+        assertEquals(1, cli("export-matches", "--kind", "frob").code)
+        assertTrue("export_saved_matches" in Mcp.toolNames)
+    }
+
     @Test fun savedSchedulesAndSeveralSyncsAtOnce() {
         val made = cli("schedules", "add", "Mornings", "--every", "1440", "--at", "7:30")
         assertEquals(made.toString(), 0, made.code)
@@ -105,5 +121,56 @@ class ParityCliTest {
         assertTrue(cli("schedules", "rm", "Mornings").out.contains("Deleted"))
         assertTrue(cli("schedules").out.contains("No saved schedule"))
         assertEquals(2, cli("edit-many", "Road trip").code)
+        // #80: stars for several syncs at once; only a playlist file towards a server that takes them is changed.
+        val navi = com.xlollx.songport.providers.SubsonicProvider()
+        com.xlollx.songport.providers.Providers.testDoubles = listOf(LocalFilesProvider, navi)
+        try {
+            env.store.upsertJob(SyncJob("j3", "Stars", PlaylistRef(LocalFilesProvider.id, "Road trip", "Road trip"), PlaylistRef(navi.id, "p", "Stars")))
+            assertEquals(0, cli("edit-many", "Road trip", "Stars", "--ratings", "all").code)
+            assertTrue(env.store.job("j3")!!.let { it.copyRatings && it.copyComputedRatings })
+            assertFalse(env.store.job("j1")!!.copyRatings)
+            assertEquals(0, cli("edit-many", "Stars", "--ratings", "own").code)
+            assertTrue(env.store.job("j3")!!.let { it.copyRatings && !it.copyComputedRatings })
+            assertEquals(0, cli("edit-many", "Stars", "--ratings", "off").code)
+            assertFalse(env.store.job("j3")!!.copyRatings)
+            assertTrue(cli("edit-many", "Stars", "--ratings", "some").code != 0)
+            // Order, "renews itself" and the matching rules, each on its own; only the syncs that offer one change.
+            env.store.upsertJob(env.store.job("j3")!!.copy(mirrorRemovals = true))
+            cli("edit-many", "Road trip", "Stars", "--keep-order", "--follows", "--strictness", "strict", "--explicit", "clean", "--same-album", "--studio-only", "--artist-names-differ").let { assertEquals(it.toString(), 0, it.code) }
+            env.store.job("j3")!!.let { assertTrue(it.keepOrder && it.followsChanges); assertEquals(com.xlollx.songport.model.MatchPolicy(1, -1, true, true, true), it.policy) }
+            assertFalse(env.store.job("j1")!!.keepOrder)
+            assertEquals(com.xlollx.songport.model.MatchPolicy(1, -1, true, true, true), env.store.job("j1")!!.policy)
+            assertEquals(0, cli("edit-many", "Stars", "--no-keep-order", "--strictness", "loose").code)
+            env.store.job("j3")!!.let { assertFalse(it.keepOrder); assertTrue(it.followsChanges); assertEquals(-1, it.policy.strictness); assertTrue(it.policy.studioOnly) }
+            assertTrue(cli("edit-many", "Stars", "--keep-order", "--no-keep-order").code != 0)
+            assertTrue(cli("edit-many", "Stars", "--strictness", "fierce").code != 0)
+        } finally { com.xlollx.songport.providers.Providers.testDoubles = emptyList() }
+    }
+
+    @Test fun myRecordsRemoveOnlyDoesItWithYesAndOnlyTheCopyNamed() {
+        // A 1.18 feature: behind the release switch.
+        Features.v2 = true
+        try { myRecordsRemoveBody() } finally { Features.v2 = Features.START }
+    }
+
+    private fun myRecordsRemoveBody() {
+        com.xlollx.songport.sync.Records.saveToken(env, "TOKEN")
+        Discogs.keep(env, Discogs.Collection("tester", listOf(
+            Discogs.Item(1810187, "Kid A", "Radiohead", 2000, instance = 11, folder = 1),
+            Discogs.Item(28461, "Mezzanine", "Massive Attack", 1998, instance = 12, folder = 1),
+            Discogs.Item(28461, "Mezzanine", "Massive Attack", 1998, instance = 13, folder = 1),
+        ), at = System.currentTimeMillis()))
+        // Without --yes: what it would do, and nothing done.
+        val dry = cli("my-records", "remove", "collection", "1810187")
+        assertEquals(dry.toString(), 2, dry.code)
+        assertTrue(dry.toString(), dry.out.contains("Would remove 1") && dry.out.contains("Kid A") && dry.out.contains("Nothing was removed"))
+        // A record held twice: the copy must be named.
+        val twice = cli("my-records", "remove", "collection", "28461", "--yes")
+        assertEquals(twice.toString(), 2, twice.code)
+        assertTrue(twice.toString(), twice.err.contains("28461:12") && twice.err.contains("28461:13"))
+        // Not in the list: failure, nothing sent.
+        assertEquals(1, cli("my-records", "remove", "collection", "5", "--yes").code)
+        assertEquals(2, cli("my-records", "remove", "shelf", "5").code)
+        assertTrue(cli("my-records").out.contains("28461:13"))
     }
 }

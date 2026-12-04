@@ -153,9 +153,11 @@ private enum class Tool(val icon: androidx.compose.ui.graphics.vector.ImageVecto
  */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-fun ToolsScreen(snackbar: SnackbarHostState, onManageFiles: () -> Unit = {}, onSendTo: (id: String, name: String) -> Unit = { _, _ -> }, onTransfer: () -> Unit = {}, onSyncStarted: () -> Unit = {}, onManage: (MusicProvider) -> Unit = {}, onScan: (MusicProvider) -> Unit = {}, onUnplayable: (MusicProvider) -> Unit = {}, onSubpage: (Boolean) -> Unit = {}, onGoToAccounts: () -> Unit = {}, onStats: () -> Unit = {}, onBackup: () -> Unit = {}, openDedupe: String? = null, onDedupeOpened: () -> Unit = {}, openAiSetup: Boolean = false, onAiSetupOpened: () -> Unit = {}, onReview: (reportId: String) -> Unit = {}, openMatches: Boolean = false, onMatchesOpened: () -> Unit = {}, openFiles: FilesStart? = null, onFilesOpened: () -> Unit = {}) {
+fun ToolsScreen(snackbar: SnackbarHostState, onManageFiles: () -> Unit = {}, onSendTo: (id: String, name: String) -> Unit = { _, _ -> }, onTransfer: () -> Unit = {}, onSyncStarted: () -> Unit = {}, onManage: (MusicProvider) -> Unit = {}, onScan: (MusicProvider) -> Unit = {}, onUnplayable: (MusicProvider) -> Unit = {}, onSubpage: (Boolean) -> Unit = {}, onGoToAccounts: () -> Unit = {}, onStats: () -> Unit = {}, onBackup: () -> Unit = {}, openDedupe: String? = null, onDedupeOpened: () -> Unit = {}, openAiSetup: Boolean = false, onAiSetupOpened: () -> Unit = {}, onReview: (reportId: String) -> Unit = {}, openMatches: Boolean = false, onMatchesOpened: () -> Unit = {}, openFiles: FilesStart? = null, onFilesOpened: () -> Unit = {}, openWanted: String? = null, onWantedOpened: () -> Unit = {}) {
     val ctx = LocalContext.current
-    val connected = Providers.connectors().filter { it.requiresAuth && it.isConnected(ctx) }
+    val storeData = remember { com.xlollx.songport.data.Store.get(ctx) }.state.collectAsState().value
+    // Not at every recomposition: asking each connector reads the Keystore (or calls the plugin, on the stores' builds).
+    val connected = remember(storeData.settings.connectors) { Connections.connected(ctx.env, Providers.connectors().filter { it.requiresAuth }) }
     var selectedId by rememberSaveable { mutableStateOf(connected.firstOrNull()?.id) }
     val provider = connected.firstOrNull { it.id == selectedId } ?: connected.firstOrNull()
     // Saved: a rotation or a fold keeps the open tool on screen.
@@ -174,13 +176,19 @@ fun ToolsScreen(snackbar: SnackbarHostState, onManageFiles: () -> Unit = {}, onS
     }
     // Import file / Paste a list from the Accounts File card: File playlists, which begins it (#85).
     LaunchedEffect(openFiles) { if (openFiles != null) open = Tool.FILES }
+    // Missing on my server, from a sync's not found or a notice: on that sync ("" = all of them).
+    var wantedSync by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(openWanted) {
+        val id = openWanted ?: return@LaunchedEffect
+        wantedSync = id.ifEmpty { null }; open = Tool.WANTED
+        onWantedOpened()
+    }
     // "All tracks to fix" from a sync's review: Saved matches, on its To fix tab.
     LaunchedEffect(openMatches) {
         if (!openMatches) return@LaunchedEffect
         open = Tool.MATCHES
         onMatchesOpened()
     }
-    val storeData = remember { com.xlollx.songport.data.Store.get(ctx) }.state.collectAsState().value
     val hasOneOffs = storeData.jobs.any { it.oneOff }
     val hasServerSync = storeData.syncs.any { com.xlollx.songport.sync.Wanted.isServer(it.target.provider) }
     val serverOn = remember { com.xlollx.songport.sync.ServerLink.isOn(ctx) }
@@ -212,14 +220,14 @@ fun ToolsScreen(snackbar: SnackbarHostState, onManageFiles: () -> Unit = {}, onS
         BackHandler { close() }
         // Nested in the tab, which keeps the status-bar inset (no second gap); the end of the page
         // clears the glass bottom bar.
-        Scaffold(
+        ThemedScaffold(
             // Above the glass bottom bar, which the page runs under: a snackbar there would be hidden by it.
             snackbarHost = { SnackbarHost(local, Modifier.padding(bottom = LocalBottomBarInset.current)) },
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 val picked = selection.value
                 if (picked != null) SelectionTopBar(picked, windowInsets = WindowInsets(0, 0, 0, 0))
-                else TopAppBar(
+                else ThemedTopAppBar(
                     title = { Text(stringResource(current.titleRes)) },
                     navigationIcon = { IconButton(onClick = { close() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
                     // Saved matches: what changing, accepting a proposal and ignoring do, as in a sync's review.
@@ -248,7 +256,7 @@ fun ToolsScreen(snackbar: SnackbarHostState, onManageFiles: () -> Unit = {}, onS
                         Tool.DEDUPE -> provider?.let { DedupeCard(it, local) }
                         Tool.MBTAGS -> provider?.let { MbTagsCard(it, local) }
                         Tool.LYRICS -> provider?.let { LyricsCard(it, local) }
-                        Tool.WANTED -> WantedCard(local)
+                        Tool.WANTED -> WantedCard(local, wantedSync) { wantedSync = null }
                         Tool.SERVER -> ServerSyncsPage(local)
                         Tool.RECENT -> RecentTransfersPage(onReview)
                         Tool.MATCHES -> SavedMatchesPage(local) { open = Tool.FILES }
@@ -293,8 +301,9 @@ fun ToolsScreen(snackbar: SnackbarHostState, onManageFiles: () -> Unit = {}, onS
             ToolRow(Tool.STATS, provider) { onStats() }
             ToolRow(Tool.MANAGE, provider) { onManage(it!!) }
             ToolRow(Tool.SCAN, provider) { onScan(it!!) }
-            // Only for who syncs to a server of their own: the songs it still lacks.
-            if (hasServerSync) ToolRow(Tool.WANTED, provider) { open = Tool.WANTED }
+            // Only for who syncs to a server of their own, and only on such a server (Navidrome, Jellyfin,
+            // Plex…): the songs it still lacks. A streaming service chosen above has nothing "missing on my server".
+            if (hasServerSync && provider != null && com.xlollx.songport.sync.Wanted.isServer(provider.id)) ToolRow(Tool.WANTED, provider) { wantedSync = null; open = Tool.WANTED }
             // Every service's songs not found, as a file or a File playlist.
             if (notFound > 0) ToolRow(Tool.NOTFOUND, provider) { exporting = true }
             // Only with "Coordinate with my server" set: the server's syncs, run and reviewed from here.

@@ -36,7 +36,6 @@ class DeezerWebServerProvider(override val slot: String = "") : CookieConnector 
     override val familyName: String get() = "Deezer"
     override val brandColor = 0xFFA238FF
     override val noteName = "provider_note_deezer_bridge"
-    override val alpha: Boolean get() = true
     override val supportsLikedSongs = true
     override val supportsLikedTarget = true
     /** Another account: its own cookies, kv file and caches (see [ServerWebHost]). */
@@ -195,7 +194,7 @@ class DeezerWebServerProvider(override val slot: String = "") : CookieConnector 
         DeezerWebClient.forget(ServerWebHost.scope(ctx, id))
     }
 
-    private fun toPlaylist(p: PlaylistDto) = Playlist(p.id, p.name, p.count, ownedByMe = p.owned, description = p.description)
+    private fun toPlaylist(p: PlaylistDto) = Playlist(p.id, p.name, p.count, ownedByMe = p.owned, description = p.description, imageUrl = p.image)
 
     /** The same fields the app reads from the Bridge's answer. */
     private fun toTrack(t: TrackDto): Track = Track(

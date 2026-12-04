@@ -227,15 +227,16 @@ fun DiscoverScreen(
 
     if (current != null) {
         val local = remember { SnackbarHostState() }
+        val pageScope = androidx.compose.runtime.rememberCoroutineScope()
         // Followed artists: its settings sheet, opened from the gear in the bar.
         var followedSettings by remember { mutableStateOf(false) }
         BackHandler { close() }
-        Scaffold(
+        ThemedScaffold(
             // Above the glass bottom bar, which the page runs under: a snackbar there would be hidden by it.
             snackbarHost = { SnackbarHost(local, Modifier.padding(bottom = LocalBottomBarInset.current)) },
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                TopAppBar(
+                ThemedTopAppBar(
                     title = { Text(stringResource(current.titleRes)) },
                     navigationIcon = { IconButton(onClick = { close() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
                     actions = {
@@ -248,7 +249,7 @@ fun DiscoverScreen(
             },
         ) { padding ->
             val scroll = rememberScrollState()
-            androidx.compose.runtime.CompositionLocalProvider(LocalToolScroll provides scroll) { Column(
+            androidx.compose.runtime.CompositionLocalProvider(LocalToolScroll provides scroll, LocalToolSnackbar provides local, LocalToolScope provides pageScope) { Column(
                 Modifier.padding(padding).verticalScroll(scroll)
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp + LocalBottomBarInset.current),
             ) {
@@ -405,8 +406,12 @@ private fun DiscoverTile(card: DiscoverCard, disabledWhy: String?, modifier: Mod
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val enabled = disabledWhy == null
     Card(
-        onClick = onClick, modifier = modifier, shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer, disabledContainerColor = MaterialTheme.colorScheme.surfaceContainer),
+        onClick = onClick, modifier = modifier.themeCard(RoundedCornerShape(20.dp)), shape = RoundedCornerShape(20.dp),
+        // Classic's tiles are white on its grey page; the text colour named, as the container may be clear.
+        colors = CardDefaults.cardColors(
+            containerColor = themedContainer(discoverTileColor()), disabledContainerColor = themedContainer(discoverTileColor()),
+            contentColor = MaterialTheme.colorScheme.onSurface, disabledContentColor = MaterialTheme.colorScheme.onSurface,
+        ),
     ) {
         Box(Modifier.fillMaxWidth()) {
             Column(Modifier.onSizeChanged { onMeasured(it.height) }.padding(14.dp).fillMaxWidth()) {
@@ -434,3 +439,7 @@ internal fun shareText(ctx: Context, text: String) {
     val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
     runCatching { ctx.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }
+
+/** A Discover tile's fill: the raised container, white on Classic's grey page (where the container is the page's grey). */
+@Composable
+private fun discoverTileColor(): Color = if (LocalThemeStyle.cardDeco == CardDeco.TILE) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer

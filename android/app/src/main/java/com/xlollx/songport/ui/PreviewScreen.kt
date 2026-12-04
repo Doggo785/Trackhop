@@ -30,6 +30,9 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.text.style.TextDecoration
+import com.xlollx.songport.sync.Blocklist
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,6 +50,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -100,11 +104,16 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
     val data by store.state.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    // What the blocklist catches shows at once as not added; the sync leaves those out when it runs.
+    val blocked = remember(data.settings.blocklist) { Blocklist.checker(data.settings) }
+    val blacklist: (Track, Boolean) -> Unit = { t, artistOnly -> blacklistTrack(ctx, store, scope, snackbar, t, artistOnly) }
     var plan by remember { mutableStateOf<SyncPlan?>(null) }
     var progress by remember { mutableStateOf<Progress?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmRemovals by remember { mutableStateOf(false) }
     var confirmShrink by remember { mutableStateOf(false) }
+    // The last run stopped because the copy of the destination it needed first could not be made (sync/DestinationCopies).
+    var confirmNoCopy by remember { mutableStateOf(false) }
     // Another sync reading the same connector, which lists one playlist at a time: said, not a silent spinner.
     var waitingFor by remember { mutableStateOf<ServiceReads.Reader?>(null) }
     ScreenBackHandler(onClose)
@@ -138,13 +147,14 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
     val dstName = dst?.displayName ?: job.target.provider
     val p = plan
     val hasWork = p != null && (p.toAdd.isNotEmpty() || p.toRemove.isNotEmpty() || job.target.playlistId == null)
+    val copyFailed = current.lastReportId?.let { id -> data.reports.firstOrNull { it.id == id } }?.copyFailed == true
     // Into Liked songs a removal is an unlike: the counts and the confirmation say so.
     val unlikes = job.target.playlistId == MusicProvider.LIKED_ID
 
-    Scaffold(
+    ThemedScaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
+            ThemedTopAppBar(
                 title = { Text(stringResource(R.string.preview_title, job.name), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
                 actions = { HelpButton(Helps.preview, Helps.previewRun, label = stringResource(R.string.preview)) },
@@ -157,10 +167,12 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
                     onClick = {
                         if (p.removalsNeedConfirmation && confirmRemovals) store.confirmRemovals(job.id, p.toRemove.map { it.id })
                         if (p.targetShrunkFrom > 0 && confirmShrink) store.confirmTargetShrink(job.id)
+                        if (copyFailed && confirmNoCopy) com.xlollx.songport.sync.DestinationCopies.confirmWithoutCopy(com.xlollx.songport.platform.AndroidEnv.of(ctx), job.id)
                         Previews.clear(job.id)
                         onRun(job)
                     },
-                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp).heightIn(min = 52.dp),
+                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp).heightIn(min = 52.dp).themeAction(ButtonDefaults.shape),
+                    colors = themedButtonColors(),
                 ) {
                     Icon(Icons.Filled.PlayArrow, null)
                     Spacer(Modifier.width(8.dp))
@@ -188,7 +200,7 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
                 else -> {
                     // The plan in figures, as on the card after a run.
                     val figures = buildList<@Composable (Modifier) -> Unit> {
-                        add { m -> Stat("+${p.toAdd.size}", stringResource(R.string.preview_tile_add), m, tint = MaterialTheme.colorScheme.primary) }
+                        add { m -> Stat("+${p.toAdd.count { !blocked.blocks(it) }}", stringResource(R.string.preview_tile_add), m, tint = MaterialTheme.colorScheme.primary) }
                         if (job.mirrorRemovals || job.twoWayRemovals) add { m ->
                             Stat(
                                 "−${p.toRemove.size}", stringResource(if (unlikes) R.string.preview_tile_unlike else R.string.preview_tile_remove), m,
@@ -238,7 +250,7 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
                             }
                         }
                     }
-                    if (hasWork && (p.removalsNeedConfirmation || p.targetShrunkFrom > 0)) PageCard(edge = MaterialTheme.colorScheme.error.copy(alpha = 0.5f)) {
+                    if (hasWork && (p.removalsNeedConfirmation || p.targetShrunkFrom > 0 || copyFailed)) PageCard(edge = MaterialTheme.colorScheme.error.copy(alpha = 0.5f)) {
                         Column(Modifier.padding(vertical = 4.dp)) {
                         // The one place large removals are confirmed: a deliberate tick, then Run now.
                         // Unticked, the run adds as usual and holds the removals back again.
@@ -252,6 +264,19 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
                                 Text(stringResource(if (unlikes) R.string.preview_unlike_confirm else R.string.preview_remove_confirm, p.toRemove.size), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                                 HelpButton(Helps.removals)
                             }
+                            // A source that renews itself (daylist, Blend, Discover Weekly): one tap says so, and these removals need no tick any more.
+                            if (com.xlollx.songport.sync.ChangingPlaylists.offerFollows(current, Providers.byId(current.source.provider)?.serviceId)) {
+                                TextButton(
+                                    onClick = {
+                                        store.upsertJob(current.copy(followsChanges = true))
+                                        Previews.clear(job.id)
+                                        plan = p.copy(removalsNeedConfirmation = false)
+                                        scope.launch { snackbar.showSnackbar(ctx.getString(R.string.preview_follows_done)) }
+                                    },
+                                    modifier = Modifier.padding(start = 8.dp),
+                                ) { Text(stringResource(R.string.preview_follows_offer)) }
+                                Text(stringResource(R.string.preview_follows_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                            }
                         }
                         // The target lists far fewer tracks than the last run left (see the note above): a
                         // run stops unless this is ticked, as a listing read in part would add everything again.
@@ -263,9 +288,26 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
                                 Checkbox(checked = confirmShrink, onCheckedChange = null)
                                 Spacer(Modifier.width(12.dp))
                                 Text(
-                                    if (p.targetEmptied) stringResource(R.string.preview_rebuild_confirm) else stringResource(R.string.preview_shrunk_confirm, p.targetCount, p.targetShrunkFrom),
+                                    // Emptied in part by a library change: the rebuild also puts it back in the source's order.
+                                    when {
+                                        !p.targetEmptied -> stringResource(R.string.preview_shrunk_confirm, p.targetCount, p.targetShrunkFrom)
+                                        p.targetCount > 0 -> stringResource(R.string.preview_rebuild_part_confirm)
+                                        else -> stringResource(R.string.preview_rebuild_confirm)
+                                    },
                                     style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f),
                                 )
+                            }
+                        }
+                        // The copy of the destination a big change needs first could not be made: the run
+                        // stops again unless this is ticked, and then goes ahead without it, this once.
+                        if (copyFailed) {
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(value = confirmNoCopy, role = Role.Checkbox, onValueChange = { confirmNoCopy = it }).padding(horizontal = 16.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked = confirmNoCopy, onCheckedChange = null)
+                                Spacer(Modifier.width(12.dp))
+                                Text(stringResource(R.string.preview_copy_failed_confirm, dstName), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -275,8 +317,10 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
                         var openReview by remember { mutableStateOf<String?>(null) }
                         val webSearch = remember(dst) { dst?.webSearch(ctx) }
                         p.uncertain.forEach { review ->
+                            var menu by remember { mutableStateOf(false) }
+                            Box {
                             ReviewRow(
-                                review = review, dstName = dstName,
+                                review = review, dstName = dstName, onLongPress = { menu = true },
                                 expanded = openReview == review.source.id,
                                 onToggle = { openReview = if (openReview == review.source.id) null else review.source.id },
                                 onKeep = {
@@ -295,11 +339,13 @@ fun PreviewScreen(job: SyncJob, onClose: () -> Unit, onRun: (SyncJob) -> Unit) {
                                 },
                                 onError = { m -> scope.launch { snackbar.showSnackbar(m.ifBlank { ctx.getString(R.string.error_generic) }) } },
                             )
+                            BlacklistMenu(menu, { menu = false }, review.source) { artistOnly -> blacklist(review.source, artistOnly) }
+                            }
                         }
                     }
-                    TrackList(stringResource(R.string.preview_add, p.toAdd.size), p.toAdd, MaterialTheme.colorScheme.primary)
+                    TrackList(stringResource(R.string.preview_add, p.toAdd.count { !blocked.blocks(it) }), p.toAdd, MaterialTheme.colorScheme.primary, blocked = blocked, onBlacklist = blacklist)
                     TrackList(stringResource(if (unlikes) R.string.preview_unlike else R.string.preview_remove, p.toRemove.size), p.toRemove, MaterialTheme.colorScheme.error)
-                    TrackList(stringResource(R.string.preview_unmatched, p.unmatched.size), p.unmatched, MaterialTheme.colorScheme.tertiary)
+                    TrackList(stringResource(R.string.preview_unmatched, p.unmatched.size), p.unmatched, MaterialTheme.colorScheme.tertiary, blocked = blocked, onBlacklist = blacklist)
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -393,7 +439,7 @@ private fun progressLabel(p: Progress): String = when (p.step) {
 
 /** One list of the plan in a card: a coloured mark, title and artist per track; the first few, then all on a tap. */
 @Composable
-private fun TrackList(title: String, tracks: List<Track>, accent: Color, first: Int = 8) {
+private fun TrackList(title: String, tracks: List<Track>, accent: Color, first: Int = 8, blocked: Blocklist.Checker? = null, onBlacklist: ((Track, Boolean) -> Unit)? = null) {
     if (tracks.isEmpty()) return
     var all by remember(tracks) { mutableStateOf(false) }
     PageCard {
@@ -405,10 +451,28 @@ private fun TrackList(title: String, tracks: List<Track>, accent: Color, first: 
             }
             Spacer(Modifier.height(6.dp))
             (if (all) tracks.take(500) else tracks.take(first)).forEach { t ->
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp).semantics(mergeDescendants = true) {}) {
-                    Text(t.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val sub = listOf(t.artistLine, t.album).filter { it.isNotBlank() }.joinToString(" · ")
-                    if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                var menu by remember { mutableStateOf(false) }
+                val out = blocked?.blocks(t) == true
+                Box {
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .then(if (onBlacklist != null) Modifier.combinedClickable(
+                                // A tap opens the blacklist menu too, with its name: the long press alone was found by no one (and by no screen reader).
+                                onClickLabel = stringResource(R.string.blacklist_menu), onLongClickLabel = stringResource(R.string.blacklist_menu),
+                                onClick = { menu = true }, onLongClick = { menu = true },
+                            ) else Modifier)
+                            .padding(horizontal = 16.dp, vertical = 5.dp).semantics(mergeDescendants = true) {},
+                    ) {
+                        Text(
+                            t.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            textDecoration = if (out) TextDecoration.LineThrough else null,
+                            color = if (out) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified,
+                        )
+                        val sub = listOf(t.artistLine, t.album).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (out) Text(stringResource(R.string.blacklist_skipped), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (onBlacklist != null) BlacklistMenu(menu, { menu = false }, t) { artistOnly -> onBlacklist(t, artistOnly) }
                 }
             }
             if (!all && tracks.size > first) TextButton(onClick = { all = true }, modifier = Modifier.padding(start = 4.dp).heightIn(min = 48.dp)) {

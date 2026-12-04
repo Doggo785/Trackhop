@@ -173,8 +173,56 @@ class FakeServerProvidersTest {
         assertEquals(listOf(null, null, null), requests.map { it.query["p"] })
     }
 
+    @Test fun subsonicNeverSendsAWriteTwiceAfterA504() = runBlocking {
+        var proxyDown = false
+        val writes = listOf("/updatePlaylist", "/createPlaylist", "/getPlaylists")
+        answer = { r ->
+            when {
+                proxyDown && writes.any { r.path.endsWith(it) } -> 504 to ""
+                r.path.endsWith("/getPlaylist") -> 200 to subsonic("1.16.1", ""","playlist":{"id":"pl","entry":[{"id":"a"},{"id":"x"},{"id":"y"},{"id":"b"}]}""")
+                else -> 200 to subsonic("1.16.1")
+            }
+        }
+        val p = SubsonicProvider()
+        p.login(ctx, url, "admin", "pw")
+        val pause = com.xlollx.songport.net.Http.pause
+        com.xlollx.songport.net.Http.pause = {}
+        try {
+            proxyDown = true
+            // The proxy answered 504, the server may well have written: once, not again.
+            runCatching { p.addTracks(ctx, "pl", listOf(Track(id = "a", title = "A"))) }
+            runCatching { p.removeTracks(ctx, "pl", listOf(Track(id = "b", title = "B", itemId = "3"))) }
+            runCatching { p.createPlaylist(ctx, "New", "") }
+            assertEquals(2, requests.count { it.path.endsWith("/updatePlaylist") })
+            assertEquals(1, requests.count { it.path.endsWith("/createPlaylist") })
+            // A read is still asked a second time.
+            runCatching { p.playlists(ctx) }
+            assertEquals(2, requests.count { it.path.endsWith("/getPlaylists") })
+            // Koel and Funkwhale speak through the same calls.
+            assertTrue("updatePlaylist" in SubsonicProvider.WRITES && "createPlaylist" in SubsonicProvider.WRITES)
+        } finally {
+            com.xlollx.songport.net.Http.pause = pause
+        }
+    }
+
+    @Test fun subsonicRemovesEachSongWhereItIsNow() = runBlocking {
+        // Read as a, b, c, d; meanwhile "a" was taken out on another device: b, c, d.
+        answer = { r ->
+            if (r.path.endsWith("/getPlaylist")) 200 to subsonic("1.16.1", ""","playlist":{"id":"pl","entry":[{"id":"b"},{"id":"c"},{"id":"d"}]}""")
+            else 200 to subsonic("1.16.1")
+        }
+        val p = SubsonicProvider()
+        p.login(ctx, url, "admin", "pw")
+        // c and d as read (2, 3) are now at 1 and 2; a is gone: nothing else is touched.
+        p.removeTracks(ctx, "pl", listOf(Track(id = "a", title = "A", itemId = "0"), Track(id = "c", title = "C", itemId = "2"), Track(id = "d", title = "D", itemId = "3")))
+        assertEquals(listOf("1", "2"), requests.single { it.path.endsWith("/updatePlaylist") }.query["songIndexToRemove"])
+    }
+
     @Test fun subsonicRemovesTheFirstEntryAsAmpacheReadsIt() = runBlocking {
-        answer = { 200 to subsonic("1.16.1") }
+        answer = { r ->
+            if (r.path.endsWith("/getPlaylist")) 200 to subsonic("1.16.1", ""","playlist":{"id":"pl","entry":[{"id":"a"},{"id":"x"},{"id":"y"},{"id":"z"},{"id":"b"}]}""")
+            else 200 to subsonic("1.16.1")
+        }
         val p = SubsonicProvider()
         p.login(ctx, url, "admin", "pw")
         p.removeTracks(ctx, "pl", listOf(Track(id = "a", title = "A", itemId = "0"), Track(id = "b", title = "B", itemId = "4")))
@@ -372,6 +420,32 @@ class FakeServerProvidersTest {
     }
 
     // ------------------------------------------------------------------ Plex
+
+    @Test fun plexNeverAddsToAPlaylistTwiceAfterA504() = runBlocking {
+        var proxyDown = false
+        answer = { r ->
+            when {
+                r.path == "/identity" -> 200 to """{"MediaContainer":{"machineIdentifier":"abc"}}"""
+                proxyDown -> 504 to ""
+                else -> 404 to ""
+            }
+        }
+        val p = PlexProvider()
+        p.login(ctx, url, "", "token")
+        val pause = com.xlollx.songport.net.Http.pause
+        com.xlollx.songport.net.Http.pause = {}
+        try {
+            proxyDown = true
+            // PUT .../items appends: sent again it would add the songs twice.
+            runCatching { p.addTracks(ctx, "10", listOf(Track(id = "5", title = "A"))) }
+            assertEquals(1, requests.count { it.method == "PUT" && it.path == "/playlists/10/items" })
+            // A read is still asked a second time.
+            runCatching { p.playlists(ctx) }
+            assertEquals(2, requests.count { it.method == "GET" && it.path == "/playlists" })
+        } finally {
+            com.xlollx.songport.net.Http.pause = pause
+        }
+    }
 
     @Test fun plexSearchesByTitleAndPutsTheArtistFirst() = runBlocking {
         answer = { r ->
@@ -688,6 +762,30 @@ class FakeServerProvidersTest {
         assertEquals(listOf("u1"), fav.first().query["userId"])
     }
 
+    @Test fun jellyfinReadsEveryPageOfTheFavourites() = runBlocking {
+        val favs = (1..5).map { "f$it" }
+        answer = { r ->
+            when {
+                r.path == "/Items" && r.query["Filters"] == listOf("IsFavorite") -> {
+                    val from = r.query["StartIndex"]?.single()?.toInt() ?: 0
+                    val n = r.query["Limit"]?.single()?.toInt() ?: favs.size
+                    200 to favs.drop(from).take(n).joinToString(",", """{"Items":[""", "]}") { """{"Id":"$it","Name":"$it"}""" }
+                }
+                else -> jellyfin12(r)
+            }
+        }
+        val page = JellyfinProvider.favouritesPage
+        JellyfinProvider.favouritesPage = 2
+        try {
+            val p = JellyfinProvider()
+            p.login(ctx, url, "admin", "pw")
+            assertEquals(favs, p.tracks(ctx, MusicProvider.LIKED_ID).map { it.id })
+            assertEquals(listOf("0", "2", "4"), requests.filter { it.query["Filters"] == listOf("IsFavorite") }.map { it.query["StartIndex"]?.single() })
+        } finally {
+            JellyfinProvider.favouritesPage = page
+        }
+    }
+
     @Test fun jellyfinBeforeTheNewRoutesFallsBackToThePerUserOnesAndRemembers() = runBlocking {
         answer = { r ->
             when {
@@ -910,7 +1008,7 @@ class FakeServerProvidersTest {
         assertEquals(1.0, Matcher.score(wanted, found.first()), 0.0)
         assertTrue(Matcher.score(wanted, found[1]) < 1.0)
         // The ids are asked for with the search.
-        assertTrue(requests.filter { it.path == "/Items" }.all { it.query["Fields"] == listOf("ProviderIds") })
+        assertTrue(requests.filter { it.path == "/Items" }.all { it.query["Fields"] == listOf("ProviderIds,Path") })
         // Without the id, the same search cannot tell the parts apart: none of them is exact.
         assertTrue(p.search(ctx, wanted.copy(mbids = emptyList())).none { Matcher.score(wanted.copy(mbids = emptyList()), it) >= 1.0 })
     }

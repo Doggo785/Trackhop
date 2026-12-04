@@ -1,5 +1,11 @@
 package com.xlollx.songport.ui
 
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Check
 import com.xlollx.songport.shared.NwayHistory
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.xlollx.songport.platform.env
@@ -39,6 +45,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Build
@@ -120,6 +127,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
@@ -256,6 +264,14 @@ fun SyncsScreen(
     selectModeState: androidx.compose.runtime.MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
     /** What a change to several syncs has to say (done, or what went wrong): the caller's snackbar. */
     onMessage: (String) -> Unit = {},
+    /** The header's "Sync all" (the previews' header): this screen puts its pill there, beside the bell and the cup. */
+    headerAction: androidx.compose.runtime.MutableState<(@Composable () -> Unit)?>? = null,
+    /** The search field (the caller keeps what is typed): behind a magnifier on the status line, unless [searchInBar]. */
+    searchField: (@Composable (Modifier) -> Unit)? = null,
+    /** A low window (a phone on its side): the field is in the bar's one row already. */
+    searchInBar: Boolean = false,
+    /** Set while the list is at its top (the caller's "New sync" is extended there). */
+    atTop: androidx.compose.runtime.MutableState<Boolean>? = null,
     /** The caller's snackbar, for the notice of a damaged state drawn above the empty list. */
     snackbar: androidx.compose.material3.SnackbarHostState? = null,
 ) {
@@ -442,7 +458,7 @@ fun SyncsScreen(
     val select: (SyncJob) -> Unit = { j ->
         if (com.xlollx.songport.sync.BulkEdit.selectable(stored, j)) { selectMode = true; lastTicked = j.id; if (j.id !in selected) selected = selected + j.id } else onMessage(notHere)
     }
-    // The sheet of the selection's action in hand ("schedule", "removals", "onoff", "color", "delete").
+    // The sheet of the selection's action in hand ("schedule", "removals", "ratings", "options", "onoff", "color", "delete").
     var bulkSheet by rememberSaveable { mutableStateOf<String?>(null) }
     // Pull to refresh = sync all. The indicator stays only while the gesture and the start are under
     // way: the cards show the progress. While syncs run, the pull is off (the pill says how many).
@@ -458,7 +474,8 @@ fun SyncsScreen(
     // Cards or tiles: its button is at the end of the row of the pill.
     val viewToggle = data.syncs.size >= 2 || minimal
     // The row under the header: the pill (two syncs or more), the filter chips, the cards-or-tiles button.
-    val runAllRow = data.syncs.isNotEmpty() || finder || viewToggle
+    // The pill lives in the header now: the only row under the status line is the selection's while selecting.
+    val runAllRow = selecting
     val filterLine = finder && effective.isActive
     // The pill's place in the list: right after the status line (the first item, still keyed "hero").
     val runAllIndex = 1
@@ -468,6 +485,7 @@ fun SyncsScreen(
     val collectionCards = if (effective.isActive) emptyList() else collections
     val firstCardUnfiltered = (if (runAllRow) 2 else 1) + (if (support != null || nudge) 1 else 0) + collectionCards.size
     var pillHeight by remember { mutableIntStateOf(0) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
     // Pinned once the list has scrolled past its place: the cards are then passing beneath it.
     val pillPinned by remember(runAllIndex) {
         derivedStateOf { listState.firstVisibleItemIndex > runAllIndex || (listState.firstVisibleItemIndex == runAllIndex && listState.firstVisibleItemScrollOffset > 0) }
@@ -497,6 +515,33 @@ fun SyncsScreen(
         val crowd = remember(data.syncs, crowdSeen) { com.xlollx.songport.sync.Timing.crowded(data.syncs, sensitive = ::spreads)?.takeIf { !crowdDismissed(it, crowdSeen) } }
         var spreading by remember { mutableStateOf<com.xlollx.songport.sync.Timing.Crowd?>(null) }
         spreading?.let { c -> SpreadDialog(data.syncs, c) { spreading = null } }
+        // "Sync all" in the header, beside the bell and the cup (two syncs or more). While syncs run it says how many,
+        // and a tap brings the first running card into view; every one paused, a tap resumes them.
+        val headerTally = SyncState.tally(running.keys, pausedSet, parkedSet, stoppingSet)
+        val onPill: () -> Unit = {
+            val firstCardNoFilter = firstCardUnfiltered + (if (crowd != null) 1 else 0)
+            val firstCard = firstCardNoFilter + (if (filterLine) 1 else 0)
+            val firstShown = shown.indexOfFirst { running.containsKey(it.id) }
+            val firstAll = data.syncs.indexOfFirst { running.containsKey(it.id) }
+            when {
+                headerTally.allPaused -> running.keys.forEach { SyncState.resume(it) }
+                firstShown >= 0 -> scope.launch { listState.animateScrollToItem(firstCard + firstShown) }
+                // Running, but hidden by the filter: show every card again, then go to it.
+                firstAll >= 0 -> {
+                    filter = SyncFilter()
+                    scope.launch {
+                        withTimeoutOrNull(1000) { snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > firstCardNoFilter + firstAll } }
+                        listState.animateScrollToItem(firstCardNoFilter + firstAll)
+                    }
+                }
+                else -> onRunAll()
+            }
+        }
+        val pill: (@Composable () -> Unit)? = if (data.syncs.size >= 2 && !selecting) ({ HeaderSyncAll(headerTally, onPill) }) else null
+        SideEffect { headerAction?.value = pill }
+        val listAtTop by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 24 } }
+        SideEffect { atTop?.value = listAtTop }
+        DisposableEffect(headerAction) { onDispose { headerAction?.value = null } }
         androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
         // Measured here, the rail, the cutout and the system's bars already left out.
         val columns = if (minimal) WindowLayout.tileColumns(maxWidth.value.toInt())
@@ -511,7 +556,8 @@ fun SyncsScreen(
             // The last card clears the bar and the floating button, and the keyboard while a search is typed.
             contentPadding = PaddingValues(
                 start = 16.dp, end = 16.dp, top = 0.dp,
-                bottom = maxOf(100.dp + LocalBottomBarInset.current, WindowInsets.ime.asPaddingValues().calculateBottomPadding() + 16.dp),
+                // The floating "New sync" (56dp, 16dp over the bar) and a gap: the last card's ⋮ and state stay clear of it.
+                bottom = maxOf(104.dp + LocalBottomBarInset.current, WindowInsets.ime.asPaddingValues().calculateBottomPadding() + 16.dp),
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -533,14 +579,46 @@ fun SyncsScreen(
                 val summary = remember(data.syncs, data.reports, runningIds, tally, changed, standsFor) { SyncSummary.of(data.syncs, data.reports, tally, runningIds, changed, standsFor) }
                 // On already (alone): a second tap takes it off again.
                 val summaryShown = summary.filter.isNotEmpty() && filter == SyncFilter(statuses = summary.filter)
+                // When the next sync runs by itself, for the subtitle ("4 syncs · next run 19:00").
+                val nextAt = remember(data.syncs, runningIds) {
+                    val now = System.currentTimeMillis()
+                    data.syncs.filter { it.enabled && it.id !in runningIds }.mapNotNull { com.xlollx.songport.sync.Timing.nextRun(it, now) }.filter { it > now }.minOrNull()
+                }
+                val counts = remember(data.syncs, data.reports, runningIds, standsFor) { SyncFilter.counts(data.syncs, data.reports, runningIds, standsFor) }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // Groups alone, no sync of its own to count.
-                    if (n > 0) SyncStatusStrip(
-                        summary, n, lastRun, shown = summaryShown,
-                        onShow = { filter = if (summaryShown) SyncFilter() else SyncFilter(statuses = summary.filter) },
-                        onStats = if (anyRun) onStats else null,
-                        offline = !rememberOnline(),
-                    )
+                    // Groups alone, no sync of its own to count. The line, then the magnifier and the list's menu
+                    // (what the cards show, select syncs, cards or tiles), as the previews' subtitle row.
+                    if (n > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+                        SyncStatusStrip(
+                            summary, n, lastRun, shown = summaryShown,
+                            onShow = { filter = if (summaryShown) SyncFilter() else SyncFilter(statuses = summary.filter) },
+                            onStats = if (anyRun) onStats else null,
+                            offline = !rememberOnline(),
+                            next = nextAt?.let { nextRunShort(ctx, it) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (searchField != null && !searchInBar) IconButton(onClick = { searchOpen = !searchOpen }, modifier = Modifier.size(48.dp).testTag(SYNC_SEARCH_OPEN_TAG)) {
+                            Icon(Icons.Filled.Search, stringResource(R.string.syncs_find_hint), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        SyncsListMenu(
+                            canSelect = tickable.size >= 2, viewToggle = viewToggle, minimal = minimal,
+                            onSelect = { haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress); selectMode = true },
+                            onToggleView = { Store.get(ctx).updateSettings { it.copy(minimalSyncs = !minimal) } },
+                        )
+                    }
+                    if (searchField != null && !searchInBar && (searchOpen || filter.query.isNotEmpty())) searchField(Modifier)
+                    // The chips right under the subtitle: All, then each status with its count, the services, the labels and the tags.
+                    if (chipsShown) Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).testTag(SYNC_CHIPS_ROW_TAG),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        androidx.compose.material3.FilterChip(
+                            selected = !effective.isActive, onClick = { filter = SyncFilter() }, shape = CircleShape, colors = themedChipColors(),
+                            label = { Text(stringResource(R.string.filter_all) + " · " + n, maxLines = 1) },
+                            leadingIcon = if (!effective.isActive) ({ Icon(Icons.Filled.Check, null, Modifier.size(androidx.compose.material3.FilterChipDefaults.IconSize)) }) else null,
+                        )
+                        SyncFinderChips(data.syncs, effective, counts, data.settings.labels, standsFor) { filter = it }
+                    }
                     if (single != null && n < IDEAS_STRIP_MAX_SYNCS && !stripHidden) {
                         ServiceIdeasStrip(single, onDismiss = { ServiceIdeas.dismissStrip(ctx); stripHidden = true }, onIdea = onIdea)
                     }
@@ -560,53 +638,7 @@ fun SyncsScreen(
                     selected.size, SyncSelection.allShown(selected, tickable), onClose = endSelection,
                     onToggleShown = { selected = SyncSelection.toggleShown(selected, tickable) },
                     modifier = Modifier.onSizeChanged { pillHeight = it.height },
-                ) else {
-                val firstCardNoFilter = firstCardUnfiltered + (if (crowd != null) 1 else 0)
-                val firstCard = firstCardNoFilter + (if (filterLine) 1 else 0)
-                // A card brought into view lands just under the pinned pill, not beneath it.
-                val tally = SyncState.tally(running.keys, pausedSet, parkedSet, stoppingSet)
-                val counts = remember(data.syncs, data.reports, runningIds, standsFor) { SyncFilter.counts(data.syncs, data.reports, runningIds, standsFor) }
-                RunAllRow(
-                    tally.takeIf { data.syncs.size >= 2 }, pinned = pillPinned, onPillHeight = { pillHeight = it },
-                    chips = if (chipsShown) ({ SyncFinderChips(data.syncs, effective, counts, data.settings.labels, standsFor) { filter = it } }) else null,
-                    // Select syncs (2.1.1): selecting starts here with none ticked, in both views, without a menu.
-                    // Then cards or tiles, at a tap; remembered (also in Settings).
-                    trailing = if (viewToggle || tickable.size >= 2) ({
-                        Row {
-                            // From two syncs on: with one there is nothing to change "at once".
-                            if (tickable.size >= 2) IconButton(onClick = { haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress); selectMode = true }, modifier = Modifier.testTag(SELECT_SYNCS_TAG)) {
-                                Icon(Icons.Outlined.CheckCircle, stringResource(R.string.bulk_select_syncs), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            if (viewToggle) IconButton(onClick = { Store.get(ctx).updateSettings { it.copy(minimalSyncs = !minimal) } }) {
-                                Icon(
-                                    if (minimal) Icons.Filled.ViewAgenda else Icons.Filled.GridView,
-                                    stringResource(if (minimal) R.string.syncs_view_cards else R.string.syncs_view_tiles), tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }) else null,
-                ) {
-                    // Every running sync paused: the pill is the way to resume them all.
-                    if (tally.allPaused) {
-                        running.keys.forEach { SyncState.resume(it) }
-                        return@RunAllRow
-                    }
-                    val firstShown = shown.indexOfFirst { running.containsKey(it.id) }
-                    val firstAll = data.syncs.indexOfFirst { running.containsKey(it.id) }
-                    when {
-                        firstShown >= 0 -> scope.launch { listState.animateScrollToItem(firstCard + firstShown, -pillHeight) }
-                        // Running, but hidden by the filter: show every card again, then go to it.
-                        firstAll >= 0 -> {
-                            filter = SyncFilter()
-                            scope.launch {
-                                withTimeoutOrNull(1000) { snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > firstCardNoFilter + firstAll } }
-                                listState.animateScrollToItem(firstCardNoFilter + firstAll, -pillHeight)
-                            }
-                        }
-                        else -> onRunAll()
-                    }
-                }
-                }
+                ) else Unit
             }
             // With a filter on: how many cards are shown, and a way to clear it all. Under the row, with the list.
             if (filterLine) item(key = "filterline", span = wholeRow) { SyncFinderSummary(listedCount, shown.size) { filter = SyncFilter() } }
@@ -662,7 +694,10 @@ fun SyncsScreen(
                     wasRunning = runningNow
                 }
                 val lift by androidx.compose.animation.core.animateDpAsState(if (isDragging) 10.dp else 0.dp, label = "lift")
-                Box(Modifier.then(
+                // Classic, one column: the cards are the rows of one grouped list (the gaps filled, a hairline between).
+                val grouped = columns == 1 && LocalThemeStyle.cardDeco == CardDeco.TILE && !isDragging
+                val at = if (grouped) listed.indexOf(job) else -1
+                Box(Modifier.then(if (grouped) Modifier.groupedListRow(first = at == 0, last = at == listed.lastIndex, gap = 12.dp) else Modifier).then(
                     if (flash.value > 0f) Modifier.border(3.dp, MaterialTheme.colorScheme.primary.copy(alpha = flash.value), MaterialTheme.shapes.large) else Modifier,
                 ).graphicsLayer {
                     shadowElevation = lift.toPx(); shape = RoundedCornerShape(24.dp); clip = false
@@ -721,7 +756,9 @@ fun SyncsScreen(
                         if (com.xlollx.songport.BuildConfig.DEBUG) android.util.Log.d("Reorder", "stop ${job.id}: to=$to dropped=$dropped now=${orderNow()}")
                         if (to >= 0 && dropped != orderNow()) {
                             Store.get(ctx).data.let { d ->
-                                Store.get(ctx).moveJob(job.id, if (nwayHidden.isEmpty()) com.xlollx.songport.sync.Labels.storeIndex(d.jobs, job.id, to, d.settings.favoritesOnTop) else NwayUi.storeIndex(d, job.id, to))
+                                // The drag's order holds the groups' hidden syncs too: the place handed on is among the syncs shown.
+                                Store.get(ctx).moveJob(job.id, if (nwayHidden.isEmpty()) com.xlollx.songport.sync.Labels.storeIndex(d.jobs, job.id, to, d.settings.favoritesOnTop)
+                                    else NwayUi.storeIndex(d, job.id, dropped.orEmpty().filter { it !in nwayHidden }.indexOf(job.id)))
                             }
                             // The store's list takes over as soon as it shows the move; at the latest, now.
                             scope.launch { kotlinx.coroutines.delay(400); if (!reorder.isAnyItemDragging) dragOrder = null }
@@ -805,6 +842,8 @@ fun SyncsScreen(
                 endSelection()
             },
             onColor = { bulkSheet = "color" }, onDelete = { bulkSheet = "delete" },
+            onRatings = { bulkSheet = "ratings" }.takeIf { com.xlollx.songport.sync.BulkEdit.selected(stored, selected).any { com.xlollx.songport.sync.BulkEdit.takesRatings(it) } },
+            onOptions = { bulkSheet = "options" }.takeIf { com.xlollx.songport.sync.BulkEdit.selected(stored, selected).any { com.xlollx.songport.sync.BulkEdit.takesMatching(it) } },
             modifier = Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, bottom = LocalBottomBarInset.current + 12.dp).widthIn(max = 560.dp),
         )
     }
@@ -826,6 +865,8 @@ fun SyncsScreen(
                 change { com.xlollx.songport.sync.BulkEdit.schedule(it, ids, c, weekday) }
             }
             "removals" -> BulkRemovalsSheet(picked, closeSheet) { mirror -> change { com.xlollx.songport.sync.BulkEdit.removals(it, ids, mirror) } }
+            "ratings" -> BulkRatingsSheet(picked, closeSheet) { r -> change { com.xlollx.songport.sync.BulkEdit.ratings(it, ids, r) } }
+            "options" -> BulkOptionsSheet(picked, closeSheet) { c -> change { com.xlollx.songport.sync.BulkEdit.options(it, ids, c) } }
             "onoff" -> BulkEnabledSheet(picked, closeSheet) { on -> change { com.xlollx.songport.sync.BulkEdit.enabled(it, ids, on) } }
             "color" -> BulkColorSheet(data, picked, closeSheet) { pick -> change { com.xlollx.songport.sync.BulkEdit.color(it, ids, pick) } }
             "delete" -> BulkDeleteDialog(SyncSelection.deleteNames(stored, ids), closeSheet) {
@@ -963,8 +1004,8 @@ private fun RunAllRow(
     ) {
     Row(
         Modifier.fillMaxWidth().onSizeChanged { onPillHeight(it.height) }
-            // Pinned, it floats over the cards: no band behind it (the owner's choice, again on 11/11).
-            .then(if (pinned) Modifier.testTag(RUN_ALL_BAND_TAG) else Modifier)
+            // Pinned, it floats over the cards on a scrim of the page's colour, so no card's text shows through under it.
+            .then(if (pinned) Modifier.testTag(RUN_ALL_BAND_TAG).background(pinnedScrim()) else Modifier)
             .padding(end = if (trailing != null) 4.dp else 0.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -998,9 +1039,12 @@ private fun RunAllRow(
                 if (tally != null) Row(Modifier.onSizeChanged { pillW = it.width }, verticalAlignment = Alignment.CenterVertically) {
                     val runningCount = tally.total
                     val busy = runningCount > 0
-                    val pillColor by androidx.compose.animation.animateColorAsState(if (busy) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primary, label = "runall-color")
-                    val pillInk by androidx.compose.animation.animateColorAsState(if (busy) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onPrimary, label = "runall-ink")
+                    // At rest the pill is the style's main action (Satin's label, Vinyl's black and gold).
+                    val painted = !busy && themeActionBrush() != null
+                    val pillColor by androidx.compose.animation.animateColorAsState(if (busy) MaterialTheme.colorScheme.secondaryContainer else themeActionContainer(), label = "runall-color")
+                    val pillInk by androidx.compose.animation.animateColorAsState(if (busy) MaterialTheme.colorScheme.onSecondaryContainer else onThemeAction(), label = "runall-ink")
                     androidx.compose.material3.Surface(
+                        modifier = if (painted) Modifier.themeAction(RoundedCornerShape(50)) else Modifier,
                         onClick = { if (!busy || tally.allPaused) haptic(); onClick() },
                         shape = RoundedCornerShape(50),
                         color = pillColor,
@@ -1087,11 +1131,14 @@ private fun JobMenuHost(
     group: GroupCard? = null,
     /** A multi sync's page: what its card's Preview opens (a group is previewed service by service there). */
     onOpenGroup: (String) -> Unit = {},
+    /** A small card, which has no run button of its own (the previews' compact row): Run now first in its menu. */
+    onRun: (() -> Unit)? = null,
     content: @Composable (List<MenuAction>) -> Unit,
 ) {
     val ctx = LocalContext.current
     // Open across a turn of the phone, with what was being chosen (the dialogs keep theirs too).
     var colorOpen by rememberSaveable { mutableStateOf(false) }
+    var colorOnlyOpen by rememberSaveable { mutableStateOf(false) }
     var moveToOpen by rememberSaveable { mutableStateOf(false) }
     if (moveToOpen) {
         val total = data.syncs.size
@@ -1127,6 +1174,12 @@ private fun JobMenuHost(
     }
     // A two-way sync is one sync to the user: both halves take the colour, its style and the star.
     val halves = { d: com.xlollx.songport.data.StoreData -> d.jobs.filter { it.id == job.id || it.id == job.linkedJobId || it.linkedJobId == job.id }.mapTo(HashSet()) { it.id } }
+    if (colorOnlyOpen) JobColorDialog(job.label ?: job.color, onDismiss = { colorOnlyOpen = false }) { pick ->
+        Store.get(ctx).update { d ->
+            val ids = halves(d)
+            com.xlollx.songport.sync.Labels.styled(d, ids, pick, com.xlollx.songport.sync.Labels.name(job, d.settings.labels))
+        }
+    }
     if (colorOpen) JobStyleDialog(
         group?.group?.name ?: job.name.ifBlank { job.source.playlistName }, job.label ?: job.color, job.accentStyle, data.settings.cardAccent, data.settings.labels, onDismiss = { colorOpen = false },
         routeGlow = job.routeGlow, settingsGlow = data.settings.routeGlowMode,
@@ -1156,6 +1209,7 @@ private fun JobMenuHost(
             LocalSyncSelect.current?.takeIf { !onServer && sharedGroup == null }?.let { sel ->
                 MenuAction(stringResource(R.string.files_select), { sel(job) }, icon = Icons.Outlined.CheckCircle, subtitle = stringResource(R.string.bulk_select_hint), highlighted = true)
             },
+            onRun?.let { MenuAction(stringResource(R.string.run_now), it, icon = Icons.Outlined.PlayCircle) },
             if (job.aiPrompt != null) MenuAction(stringResource(R.string.ai_extend), { extendOpen = true }, icon = Icons.Outlined.AutoAwesome) else null,
             // A multi sync: its page, never the preview of one of its syncs alone (whose Run would run that one only).
             // Not while it runs, as on its page: its syncs are at work.
@@ -1168,6 +1222,8 @@ private fun JobMenuHost(
             if (v2 && !onServer && sharedGroup == null && group == null && SharedUi.canShare(job)) MenuAction(stringResource(R.string.shared_share_from_sync), {
                 SharedUi.request.value = SharedUi.Request.Create(job.target, job.target.playlistName.ifBlank { job.name })
             }, icon = Icons.Outlined.GroupAdd) else null,
+            // Its songs one by one, with their matches (a multi sync's services are looked at one by one on its page).
+            if (group == null && job.radio == null) MenuAction(stringResource(R.string.match_view_menu), { MatchViewFocus.request.value = job.id }, icon = Icons.Outlined.SwapHoriz) else null,
             if (onServer) null
             else if (job.enabled) MenuAction(stringResource(R.string.sync_menu_disable), { onToggleEnabled(job) }, icon = Icons.Outlined.PauseCircle)
             else MenuAction(stringResource(R.string.sync_menu_enable), { onToggleEnabled(job) }, icon = Icons.Outlined.PlayCircle),
@@ -1180,7 +1236,9 @@ private fun JobMenuHost(
                 { Store.get(ctx).update { d -> halves(d).let { ids -> d.copy(jobs = d.jobs.map { if (it.id in ids) it.copy(favorite = !job.favorite) else it }) } } },
                 icon = if (job.favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
             ),
-            MenuAction(stringResource(R.string.job_style), { colorOpen = true }, icon = Icons.Outlined.Palette),
+            // Default: the card's whole style (colour, accent, glow); the other styles have a look of their own, the colour alone.
+            if (LocalThemeLook.current.isDefault) MenuAction(stringResource(R.string.job_style), { colorOpen = true }, icon = Icons.Outlined.Palette)
+            else MenuAction(stringResource(R.string.job_color), { colorOnlyOpen = true }, icon = Icons.Outlined.Palette),
             // The order is the list's, Sync all's and the widgets': cards are dragged (held), or put
             // at a position typed as a number.
             // Many syncs: a position typed as a number, quicker than many taps on the arrows.
@@ -1220,9 +1278,48 @@ private fun groupStatusInfo(g: GroupCard, run: SyncState.Run?, onPreview: (SyncJ
         CardStatus.OFFLINE -> CardStatusInfo(text, Tone.Neutral, Icons.Filled.CloudOff)
         CardStatus.HELD_BACK -> CardStatusInfo(text, Tone.Warning, Icons.Filled.Warning) { if (one != null) onPreview(one.job) else onOpen() }
         CardStatus.INCOMPLETE, CardStatus.NOT_ADDED -> CardStatusInfo(text, Tone.Warning, Icons.Filled.Warning, onClick = onOpen)
-        CardStatus.NOT_FOUND, CardStatus.TO_CHECK -> CardStatusInfo(text, Tone.Warning, Icons.Filled.Warning) { one?.report?.let { onReview(it.id) } ?: onOpen() }
+        CardStatus.NOT_FOUND -> {
+            // Which target left them: straight to the only one, else a short list by target.
+            val lacking = s.members.filter { it.notFound > 0 && it.notFoundReport != null }
+            var breakdown by remember { mutableStateOf(false) }
+            if (breakdown) NotFoundBreakdown(lacking, { breakdown = false }) { breakdown = false; onReview(it) }
+            CardStatusInfo(text, Tone.Warning, Icons.Filled.Warning) {
+                val single = lacking.singleOrNull()?.notFoundReport
+                when {
+                    single != null -> onReview(single.id)
+                    lacking.size > 1 -> breakdown = true
+                    else -> one?.report?.let { onReview(it.id) } ?: onOpen()
+                }
+            }
+        }
+        CardStatus.TO_CHECK -> CardStatusInfo(text, Tone.Warning, Icons.Filled.Warning) { one?.report?.let { onReview(it.id) } ?: onOpen() }
         else -> CardStatusInfo(text, Tone.Ok, Icons.Filled.CheckCircle)
     }
+}
+
+/** A multi sync's songs not found, by target: each leads to its own list to fix. */
+@Composable
+private fun NotFoundBreakdown(members: List<NwayStatus.Member>, onDismiss: () -> Unit, onReview: (String) -> Unit) {
+    val ctx = LocalContext.current
+    FitDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.pill_not_found, members.sumOf { it.notFound })) },
+        text = {
+            Column {
+                members.forEach { m ->
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).clickable { m.notFoundReport?.let { onReview(it.id) } }.padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ServiceLogo(Providers.byId(m.provider), 28.dp)
+                        Text(Providers.byId(m.provider)?.label(ctx) ?: m.provider, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(stringResource(R.string.pill_not_found, m.notFound), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.ok)) } },
+    )
 }
 
 /**
@@ -1307,7 +1404,7 @@ private fun JobCard(
     onLive: (() -> Unit)? = null,
     /** A multi sync: the card stands for the group, with its name, all its services and their state; a tap opens its page. */
     group: GroupCard? = null, onOpenGroup: (String) -> Unit = {},
-) = JobMenuHost(job, data, onEdit, onPreview, onDelete, onToggleEnabled, onMove, group, onOpenGroup) { menu ->
+) = JobMenuHost(job, data, onEdit, onPreview, onDelete, onToggleEnabled, onMove, group, onOpenGroup, onRun = if (size == CardSize.SMALL) ({ onRun(job) }) else null) { menu ->
     val ctx = LocalContext.current
     val isRunning = run != null
     val large = size == CardSize.LARGE
@@ -1331,7 +1428,7 @@ private fun JobCard(
     // A multi sync: its runs, each its services' reports added up (NwayHistory); the figures are its last run's.
     val groupRuns = if (group == null) null else remember(data.reports, group.members) { NwayHistory.runs(data.reports, group.members) }
     val shown = if (group != null) groupRuns?.lastOrNull() else report
-    val statsShown = run == null && shown != null && data.settings.newLook && shown.ok
+    val statsShown = run == null && shown != null && shown.ok
     // A multi sync's lists: its last run's reports, one per sync, put together song by song in the sheet.
     val groupLists = if (group == null) null else remember(data.reports, group.members) {
         NwayHistory.batches(data.reports, group.members).lastOrNull()?.let { GroupRunLists(it, group.members) }
@@ -1350,77 +1447,150 @@ private fun JobCard(
     val marksBeside = small && wide && statsShown
     Card(
         // While running, a tap opens the live list of tracks processed so far.
-        Modifier.fillMaxWidth().testTag(JOB_CARD_TAG).animateContentSize().clickable(enabled = isRunning || group != null) {
+        Modifier.fillMaxWidth().classicLift(MaterialTheme.shapes.large).testTag(JOB_CARD_TAG).animateContentSize().clickable(enabled = isRunning || group != null) {
             if (group != null) onOpenGroup(group.group.id) else if (onLive != null) onLive() else liveOpen = true
         },
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(containerColor = jobContainer(job.color)),
+        // Satin: a crisp short shadow under the plate, as if milled from a block.
+        elevation = CardDefaults.cardElevation(defaultElevation = if (LocalThemeStyle.cardDeco == CardDeco.SATIN) 2.dp else 0.dp),
     ) {
         val accent = jobAccent(job.color)
         // A coloured sync wears its colour on its controls too, as a gradient.
         val controls = jobControlBrush(job.color)
         val ink = jobInk(job.color)
         val accentStyle = CardAccent.resolve(job.accentStyle, Store.get(ctx).state.collectAsState().value.settings.cardAccent)
-        val side = if (large) 20.dp else 16.dp
+        // Walnut's wood ends take 10dp on each side.
+        val side = (if (large) 20.dp else 16.dp) + (if (LocalThemeStyle.cardDeco == CardDeco.WOOD) 4.dp else 0.dp)
         // On a low window (a phone on its side) a small card keeps the tighter spacing, so two still fit one above the other.
         val low = LocalWindowLayout.current.short
         val vertical = when (size) { CardSize.LARGE -> 20.dp; CardSize.MEDIUM -> 16.dp; CardSize.SMALL -> if (low) 12.dp else 14.dp }
-        val glow = routeGlowOn(job.routeGlow, accent == null, Store.get(ctx).state.collectAsState().value.settings.routeGlowMode)
+        // The style decides how the colour is worn: Default as the user chose, Satin as its anodised strip,
+        // the others on their picture (the record's label, Classic's tile, Walnut's lamp), not as a band.
+        val deco = LocalThemeStyle.cardDeco
+        val glow = deco == CardDeco.TINT && routeGlowOn(job.routeGlow, accent == null, Store.get(ctx).state.collectAsState().value.settings.routeGlowMode)
+        val bandStyle = if (deco == CardDeco.SATIN) CardAccent.CLASSIC else accentStyle
+        val band = accent.takeIf { deco == CardDeco.TINT || deco == CardDeco.SATIN }
         Column(
             // No colour of its own: the route's two brand colours, one in each corner (Settings can turn it off).
-            Modifier.then(if (glow) Modifier.routeGlow(src?.brandColor, dst?.brandColor, LocalAppDark.current) else Modifier)
-                .cardAccent(accentStyle, accent)
-                .padding(start = accentStyle.startPadding(side, accent), end = side, top = vertical, bottom = vertical),
+            Modifier.syncSurface(job.color, plate = true)
+                .then(if (glow) Modifier.routeGlow(src?.brandColor, dst?.brandColor, LocalAppDark.current) else Modifier)
+                .cardAccent(bandStyle, band)
+                .padding(start = bandStyle.startPadding(side, band), end = side, top = vertical, bottom = vertical),
         ) {
-            // Shown as a pill by the schedule, or as a badge on the logos.
+            // Shown as a word under the name, or as a badge on the logos.
             val statusOnLogos = Store.get(ctx).state.collectAsState().value.settings.cardStatusPlace == "badge"
             val status = statusInfo(job, report, run, onPreview, onReview, onOpenLog, onRun, group, onOpenGroup)
-            val logo = when (size) { CardSize.LARGE -> 34.dp; CardSize.MEDIUM -> 30.dp; CardSize.SMALL -> 28.dp }
+            // The status in words, in the sync's ink (4.5:1 on the card) as the previews have it, red for what failed,
+            // grey for a sync turned off or paused.
+            val stateInk = when {
+                status.tone == Tone.Error -> MaterialTheme.colorScheme.error
+                status.tone == Tone.Warning -> Tones.warning()
+                !job.enabled || run == SyncState.Run.PAUSED -> MaterialTheme.colorScheme.onSurfaceVariant
+                else -> ink ?: MaterialTheme.colorScheme.primary
+            }
+            val barColor = accent ?: MaterialTheme.colorScheme.primary
+            val pct = progress?.percent
+            // Where the playlist stands, as the previews draw it: what the target holds of the source (x / y)
+            // after the last run, or the run's share while it runs.
+            val have = shown?.let { r -> groupSize ?: if (r.targetCount > 0 || r.added > 0 || r.removed > 0) (r.targetCount + r.added - r.removed).coerceAtLeast(0) else r.sourceCount }
+            val of = shown?.sourceCount?.takeIf { it > 0 }
+            val restFraction = if (have != null && of != null) (have.toFloat() / of).coerceIn(0f, 1f) else null
+            val count = have?.let { h -> if (of != null) "$h / $of" else "$h" }
+            // At rest the bar is coverage, not progress: said so ("81% matched · 938 of 1151").
+            val coveragePct = restFraction?.let { Math.round(it * 100) }
+            val coverage = if (have != null && of != null && coveragePct != null) stringResource(R.string.coverage_matched, coveragePct, have, of) else null
+            val runFraction: Float? = if (run != null) group?.run?.fraction ?: pct?.let { it / 100f } else null
+            val logo = when (size) { CardSize.LARGE -> 36.dp; CardSize.MEDIUM -> 34.dp; CardSize.SMALL -> 32.dp }
+            val stateLine: @Composable (Modifier) -> Unit = { m ->
+                Text(
+                    status.text, m.then(if (status.onClick != null) Modifier.clickable(onClick = status.onClick) else Modifier),
+                    style = if (small) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+                    color = stateInk, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // The badge hangs off the logos' corner: the room it takes is reserved, so that it
-                // neither sticks out of the stack nor sits on the text beside it.
+                // The badge hangs off the logos' corner: the room it takes is reserved.
                 val overhang = if (statusOnLogos) 6.dp else 0.dp
                 Box {
-                    // A multi sync: all its services (the source first), as many as the card's size has room for.
-                    if (group != null) GroupLogos(group.members, group.run, logo, max = if (large) 5 else GROUP_LOGOS_MAX, modifier = Modifier.padding(end = overhang, bottom = overhang))
-                    else Box(Modifier.padding(end = overhang, bottom = overhang).width(logo + 22.dp).height(logo + 2.dp)) {
-                        ProviderBadge(src, logo, accountRing(src?.id))
-                        Box(Modifier.align(Alignment.CenterEnd)) { ProviderBadge(dst, logo, accountRing(dst?.id)) }
+                    when {
+                        // Vinyl: the sync is a record, its progress (or what the target holds) a ring on the edge.
+                        deco == CardDeco.RECORD -> RecordDisc(
+                            barColor, runFraction ?: restFraction, Modifier.padding(end = overhang, bottom = overhang),
+                            size = if (small) 40.dp else 52.dp, dim = run == SyncState.Run.PAUSED, running = run != null, targets = group?.members?.drop(1)?.map { Providers.byId(it.playlist.provider) }.orEmpty(),
+                            // The source's logo is the label; the target's on the corner (a multi sync: its first target).
+                            source = src, target = dst,
+                        )
+                        // Classic: the colour fills the icon square.
+                        deco == CardDeco.TILE -> IconTile(job.color, dst, 30.dp, Modifier.padding(end = overhang, bottom = overhang), multi = group != null, source = src, targets = group?.members?.drop(1)?.map { Providers.byId(it.playlist.provider) }.orEmpty())
+                        // A multi sync: all its services (the source first), as many as the card's size has room for.
+                        group != null -> GroupLogos(group.members, group.run, logo - 4.dp, max = if (large) 5 else GROUP_LOGOS_MAX, modifier = Modifier.padding(end = overhang, bottom = overhang))
+                        // The source, its target on the corner.
+                        else -> Box(Modifier.padding(end = overhang, bottom = overhang).size(logo + 6.dp)) {
+                            ProviderBadge(src, logo, accountRing(src?.id))
+                            Box(Modifier.align(Alignment.BottomEnd).border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)) { ProviderBadge(dst, logo * 0.58f, accountRing(dst?.id)) }
+                        }
                     }
                     if (statusOnLogos) StatusBadge(status, Modifier.align(Alignment.BottomEnd))
                 }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        // Walnut: the sync's colour is a lit pilot lamp before its name.
+                        if (deco == CardDeco.WOOD && accent != null) { PilotLamp(accent); Spacer(Modifier.width(6.dp)) }
+                        // Default: a dot in the sync's colour before its name.
+                        if (deco == CardDeco.TINT && accent != null) { Box(Modifier.size(8.dp).clip(CircleShape).background(accent)); Spacer(Modifier.width(8.dp)) }
                         JobMarks(job, ink, shared = group == null)
-                        Text(title, style = if (large) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium, maxLines = 1, modifier = Modifier.cardMarquee())
+                        val nameStyle = when {
+                            deco == CardDeco.TILE -> MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 22.sp)
+                            small -> MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp, lineHeight = 20.sp)
+                            else -> MaterialTheme.typography.titleMedium
+                        }
+                        Text(title, style = nameStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    // The route under the name (on a small card too), then on a small card its state, in the sync's colour.
                     Text(
                         // A multi sync: its source, then every service it reaches.
                         if (group != null) (group.members.firstOrNull()?.let { nwayMember(it) } ?: "") + "  →  " + group.members.drop(1).map { nwayMember(it) }.joinToString(", ") else
+                        // A small card: the services alone, as the previews' compact row ("Spotify → Deezer · Two-way").
+                        if (small && job.radio == null) (sharedLabel(job.source.provider) ?: src?.label(ctx) ?: job.source.provider) +
+                            " → " + (sharedLabel(job.target.provider) ?: dst?.label(ctx) ?: job.target.provider) +
+                            (if (job.linkedJobId != null) " · " + stringResource(R.string.editor_bidirectional) else "") else
                         // A radio sync's source is its station, not the File playlist that keeps what it heard.
-                        // Through its station's connector (2.2): the connector's name, then the station when it differs.
                         (job.radio?.let { r -> (src?.takeIf { job.via != null }?.label(ctx)?.takeIf { it != r.station } ?: stringResource(R.string.editor_source_radio)) + " · " + r.station }
                             ?: ((sharedLabel(job.source.provider) ?: src?.label(ctx) ?: job.source.provider).let { if (job.source.link != null) stringResource(R.string.source_link_label, it) else it } + " · " + srcName)) +
                             (if (job.linkedJobId != null) "  ↔  " else "  →  ") +
                             (sharedLabel(job.target.provider) ?: dst?.label(ctx) ?: job.target.provider) + " · " + dstName,
                         style = if (large) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, modifier = Modifier.cardMarquee(),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                    // Its label's name and its tags, on one line: what the search and the filters go by.
-                    // A small card leaves them out: its colour still shows, and the search still finds them.
+                    if (small && !statusOnLogos) stateLine(Modifier)
+                    // Its label's name and its tags: what the search and the filters go by. Not on a small card.
                     val groups = remember(job.label, job.tags, data.settings.labels) {
                         (listOf(com.xlollx.songport.sync.Labels.name(job, data.settings.labels)) + job.tags.map { tagText(it.key, it.value) }).filter { it.isNotEmpty() }.joinToString(" · ")
                     }
-                    if (groups.isNotEmpty() && !small) Text(
-                        groups, style = MaterialTheme.typography.bodySmall, color = ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+                    if (groups.isNotEmpty() && !small) Text(groups, style = MaterialTheme.typography.bodySmall, color = ink ?: MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (marksBeside) {
-                    Spacer(Modifier.width(12.dp))
-                    SmallStats(job.color, shown!!, onAdded, onRemoved, onNotFound, onTracks, Modifier.width(240.dp), inPlaylist = groupSize, ofSource = group != null)
+                if (small) {
+                    // A small card: a short bar with the count under it, then the run button and the menu.
+                    Spacer(Modifier.width(10.dp))
+                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (deco != CardDeco.RECORD) {
+                            if (run != null) runFraction?.let { SyncBar(it, barColor, Modifier.width(56.dp), paused = run == SyncState.Run.PAUSED, moving = true) }
+                            else if (restFraction != null) CoverageMeter(restFraction, barColor, coverage ?: "", Modifier.width(56.dp))
+                        }
+                        val c = if (run != null) pct?.let { "$it%" } else coveragePct?.let { stringResource(R.string.coverage_short, it) } ?: count
+                        if (c != null) Text(c, style = MaterialTheme.typography.labelSmall.merge(TabularNumbers), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                            modifier = if (onTracks != null && run == null) Modifier.clickable(onClick = onTracks) else Modifier)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    if (!statusOnLogos) StatusMark(status, stateInk, chevron = deco == CardDeco.TILE)
+                    OverflowMenu(menu, enabled = !isRunning, container = jobMenuContainer(job.color), iconTint = ink ?: MaterialTheme.colorScheme.onSurfaceVariant, title = title)
+                } else if (!statusOnLogos) {
+                    // The state's mark on the card's end (Classic: the row's chevron); a mark that acts is a button.
+                    Spacer(Modifier.width(8.dp))
+                    StatusMark(status, stateInk, chevron = deco == CardDeco.TILE)
                 }
             }
             if (run != null) {
@@ -1429,17 +1599,15 @@ private fun JobCard(
                 // engine waits does it read "Paused", with a bar that stands still.
                 val paused = run == SyncState.Run.PAUSED || run == SyncState.Run.PAUSING
                 val stopping = run == SyncState.Run.STOPPING
-                Spacer(Modifier.height(if (large) 12.dp else 8.dp))
-                val pct = progress?.percent
-                if (run == SyncState.Run.PAUSED) LinearProgressIndicator(
-                    // Frozen where the sync stopped, greyed: determinate, never the moving bar.
-                    progress = { (pct ?: 0) / 100f }, modifier = Modifier.fillMaxWidth().testTag(PAUSED_BAR_TAG),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                )
-                // A multi sync: the bar over the whole run, the logo of the service being synced right beside it.
-                else if (group?.run != null) GroupWorkBar(group.run, Modifier.fillMaxWidth(), logo = if (large) 20.dp else 16.dp)
-                else WorkBar(pct?.let { p -> { p / 100f } }, Modifier.fillMaxWidth())
+                // Vinyl: the ring on the record is the bar.
+                if (deco != CardDeco.RECORD && !small) {
+                    Spacer(Modifier.height(if (large) 12.dp else 10.dp))
+                    if (run == SyncState.Run.PAUSED) SyncBar((pct ?: 0) / 100f, barColor, Modifier.fillMaxWidth().testTag(PAUSED_BAR_TAG), paused = true)
+                    // A multi sync: the bar over the whole run, the logo of the service being synced right beside it.
+                    else if (group?.run != null) GroupWorkBar(group.run, Modifier.fillMaxWidth(), logo = if (large) 20.dp else 16.dp)
+                    else WorkBar(pct?.let { p -> { p / 100f } }, Modifier.fillMaxWidth(), color = barColor)
+                }
+                if (!small && !statusOnLogos) { Spacer(Modifier.height(6.dp)); stateLine(Modifier) }
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text(
@@ -1449,51 +1617,68 @@ private fun JobCard(
                             SyncState.Run.PAUSED -> stringResource(R.string.sync_paused) + " · "
                             SyncState.Run.RUNNING -> ""
                         } + progressText(progress) + (pct?.let { " · $it%" } ?: ""),
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelLarge, color = stateInk, modifier = Modifier.weight(1f),
                     )
                     IconButton(enabled = !stopping, modifier = Modifier.size(48.dp), onClick = { if (paused) SyncState.resume(runId) else SyncState.pause(runId) }) {
                         Icon(if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, stringResource(if (paused) R.string.sync_resume else R.string.sync_pause))
                     }
                     IconButton(enabled = !stopping, modifier = Modifier.size(48.dp), onClick = { SyncState.stop(runId) }) { Icon(Icons.Filled.Stop, stringResource(R.string.sync_stop)) }
                 }
-            } else if (group != null && !statsShown) {
-                // What the group holds and what its services lack, in a line (each service's own figures are on its page).
-                val tracks = groupTracks(group.group, group.status.last)
-                val lacking = group.status.members.sumOf { m -> m.report?.takeIf { it.jobId == m.member.down.id }?.unmatchedTracks?.size ?: data.reports.firstOrNull { it.id == m.member.down.lastReportId }?.unmatchedTracks?.size ?: 0 }
-                val line = listOfNotNull(
-                    tracks?.takeIf { group.status.last > 0 }?.let { stringResource(R.string.tracks_count, it) },
-                    lacking.takeIf { it > 0 }?.let { stringResource(R.string.pill_not_found, it) },
-                ).joinToString(" · ")
-                if (line.isNotEmpty() && !small) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            } else if (!small) {
+                if (group != null) {
+                    // A multi sync: each target with its service, and how it stands (a tick, its run, or what it lacks).
+                    Spacer(Modifier.height(12.dp))
+                    GroupTargets(group, ink, onOpenTarget = { if (it.target.playlistId != null) onOpenTarget(it) else onOpenGroup(group.group.id) }) { onOpenGroup(group.group.id) }
+                } else if (restFraction != null && deco != CardDeco.RECORD) {
+                    Spacer(Modifier.height(12.dp))
+                    // As tall as a multi sync's target row, so the two cards keep one height.
+                    Row(Modifier.height(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CoverageMeter(restFraction, barColor, coverage ?: "", Modifier.weight(1f))
+                        Spacer(Modifier.width(12.dp))
+                        Text(coverage ?: count ?: "", style = MaterialTheme.typography.bodySmall.merge(TabularNumbers), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = if (onTracks != null) Modifier.clickable(onClick = onTracks) else Modifier)
+                    }
                 }
-            } else if (marksBeside) {
-                // Beside the name already.
-            } else if (statsShown) {
-                Spacer(Modifier.height(when (size) { CardSize.LARGE -> 14.dp; CardSize.MEDIUM -> 12.dp; CardSize.SMALL -> if (low) 8.dp else 10.dp }))
-                if (small) SmallStats(job.color, shown!!, onAdded, onRemoved, onNotFound, onTracks, inPlaylist = groupSize, ofSource = group != null)
-                else RunStats(
-                    job.color, shown!!, groupRuns ?: data.reports.filter { it.jobId == job.id && !it.partial }.sortedBy { it.startedEpoch }.takeLast(10),
-                    onAdded = onAdded, onRemoved = onRemoved, onNotFound = onNotFound, onTracks = onTracks, compact = !large, inPlaylist = groupSize,
-                    ofSource = group != null,
-                )
-            } else if (report != null) {
-                Spacer(Modifier.height(if (small) 6.dp else 8.dp))
-                Text(
-                    Notifications.summary(ctx, report), style = if (small) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
-                    // The connection's failure is said calmly: it is not the sync's, and it is tried again.
-                    color = if (report.ok || report.netError != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-                    maxLines = if (small) 2 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
-                )
+                if (!statusOnLogos) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        stateLine(Modifier.weight(1f, fill = false))
+                        // Vinyl: no bar, so the count goes at the end of the state's line.
+                        if (deco == CardDeco.RECORD && count != null && group == null) {
+                            Spacer(Modifier.weight(1f))
+                            Text(coverage ?: count, style = MaterialTheme.typography.bodySmall.merge(TabularNumbers), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = if (onTracks != null) Modifier.clickable(onClick = onTracks) else Modifier)
+                        }
+                    }
+                }
+                // A large card: the last run's figures, each opening what it counts, then the last runs.
+                if (large && statsShown) {
+                    Spacer(Modifier.height(12.dp))
+                    RunFigures(shown!!, ink, onAdded, onRemoved, onNotFound, onTracks, have, ofSource = group != null)
+                    val history = groupRuns ?: data.reports.filter { it.jobId == job.id && !it.partial }.sortedBy { it.startedEpoch }.takeLast(10)
+                    if (history.size >= 2) {
+                        Spacer(Modifier.height(12.dp))
+                        val historyLabel = pluralStringResource(R.plurals.stat_history, history.size, history.size, history.count { !it.ok })
+                        // Settings › Card style › Past runs: the previews' ten blocks for "bars", the chart, the dots or the words otherwise.
+                        val historyStyle = RunHistoryStyle.of(data.settings.runHistoryStyle)
+                        if (historyStyle == RunHistoryStyle.BARS) HistoryStrip(history, barColor, historyLabel, square = deco == CardDeco.TILE || deco == CardDeco.WOOD)
+                        else RunHistory(history, historyStyle, barColor, historyLabel)
+                    }
+                } else if (report != null && !statsShown) {
+                    // Without the figures (the new look off, or a run that failed): the run in a sentence.
+                    Spacer(Modifier.height(4.dp))
+                    Text(Notifications.summary(ctx, report), style = MaterialTheme.typography.bodySmall,
+                        color = if (report.ok || report.netError != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             }
             // Brani da sistemare a mano: raggiungibili appena la ricerca e' finita, anche mentre la
             // sync sta ancora aggiungendo, e dopo, finche' ne restano. A small card leads there from
-            // its "not found" mark and its status instead.
+            // its "not found" state instead.
             val mine = report?.takeIf { it.jobId == job.id }
             val toFix = mine?.let { it.unmatchedTracks.size + it.reviewTracks.size } ?: 0
             if (toFix > 0 && report != null && !small) {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(8.dp))
                 FilledTonalButton(
                     onClick = { onReview(report.id) },
                     modifier = Modifier.fillMaxWidth().let { m -> controls?.let { m.clip(ButtonDefaults.shape).background(it) } ?: m },
@@ -1508,61 +1693,161 @@ private fun JobCard(
             if (handed != null && run == null) ServerCardStatus(handed.serverId, small)
             // A radio sync while it listens: what is on air (or that it waits for Wi-Fi, or what went wrong).
             if (job.radio != null) RadioCardStatus(job)
-            Spacer(Modifier.height(if (small) (if (low) 4.dp else 6.dp) else 8.dp))
-            val schedule: @Composable (Modifier) -> Unit = { m ->
-                Row(m, verticalAlignment = Alignment.CenterVertically) {
+            if (!small) {
+                val lastRun = group?.status?.last ?: job.lastRunEpoch
+                val last = if (lastRun > 0) formatDate(lastRun) else stringResource(R.string.last_run_never)
+                // When it runs, and when it ran: a clock and one gliding line.
+                val scheduleText = (handed?.let { stringResource(R.string.server_runs_there) }
+                    ?: job.scheduledOn?.takeIf { !job.enabled }?.let { stringResource(R.string.job_scheduled_on, it) }
+                    ?: job.radio?.let { radioWindowLabel(ctx, it) } ?: timingLabel(job)) +
+                    (if (job.archive) " · " + stringResource(R.string.job_archive_badge) else if (job.mirrorRemovals && job.linkedJobId == null) " · " + stringResource(R.string.editor_mirror) else "") + " · " + last +
+                    (report?.ratingsSet?.takeIf { it > 0 }?.let { " · " + pluralStringResource(R.plurals.ratings_set, it, it) } ?: "")
+                Spacer(Modifier.height(if (large) 12.dp else 8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Filled.Schedule, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(6.dp))
-                    val lastRun = group?.status?.last ?: job.lastRunEpoch
-                    val last = if (lastRun > 0) formatDate(lastRun) else stringResource(R.string.last_run_never)
-                    Text(
-                        // A two-way pair never removes, whatever an older version saved. A radio sync shows
-                        // its window (days and hours) where the others show their schedule.
-                        // Turned off on arrival from another device: where its schedule runs, in place of the timing.
-                        (handed?.let { stringResource(R.string.server_runs_there) }
-                            ?: job.scheduledOn?.takeIf { !job.enabled }?.let { stringResource(R.string.job_scheduled_on, it) }
-                            ?: job.radio?.let { radioWindowLabel(ctx, it) } ?: timingLabel(job)) +
-                            (if (job.archive) " · " + stringResource(R.string.job_archive_badge) else if (job.mirrorRemovals && job.linkedJobId == null) " · " + stringResource(R.string.editor_mirror) else "") + " · " + last +
-                            (report?.ratingsSet?.takeIf { it > 0 }?.let { " · " + pluralStringResource(R.plurals.ratings_set, it, it) } ?: ""),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        // Glides like the name and the services line (the fade shows it is moving, not cut).
-                        maxLines = 1,
-                        modifier = Modifier.weight(1f).cardMarquee(),
-                    )
-                }
-            }
-            // Status in the footer: the schedule gets its own line, beside the chip it was cut short.
-            // A small card keeps them on one line with the buttons, the schedule gliding if long.
-            if (!statusOnLogos && !small) schedule(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                if (!statusOnLogos) {
-                    StatusChip(status)
-                    if (small) {
+                    Text(scheduleText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (!large) {
                         Spacer(Modifier.width(8.dp))
-                        schedule(Modifier.weight(1f))
-                    } else Spacer(Modifier.weight(1f))
-                } else schedule(Modifier.weight(1f))
-                Spacer(Modifier.width(8.dp))
-                // Smaller on a medium or small card, where a 48 dp disc outweighed the line beside it.
-                FilledTonalIconButton(
-                    onClick = { haptic(); onRun(job) }, enabled = !isRunning,
-                    modifier = Modifier.size(if (large) 48.dp else 40.dp).let { m -> controls?.let { m.clip(CircleShape).background(it, alpha = if (isRunning) 0.4f else 1f) } ?: m },
-                    colors = if (controls != null) IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = Color.Transparent, contentColor = ink ?: Color.Unspecified,
-                        disabledContainerColor = Color.Transparent,
-                    ) else IconButtonDefaults.filledTonalIconButtonColors(),
-                ) {
-                    Icon(Icons.Filled.PlayArrow, stringResource(R.string.run_now), Modifier.size(if (large) 24.dp else 22.dp))
+                        SmallRunButton(isRunning, controls, ink) { haptic(); onRun(job) }
+                        OverflowMenu(menu, enabled = !isRunning, container = jobMenuContainer(job.color), iconTint = ink ?: MaterialTheme.colorScheme.onSurfaceVariant, title = title)
+                    }
                 }
-                // The menu wears the card's colour: a teal card opens a teal-tinted menu.
-                OverflowMenu(
-                    menu,
-                    enabled = !isRunning,
-                    container = jobMenuContainer(job.color),
-                    iconTint = ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
-                    title = title,
-                )
+                if (large) {
+                    // A large card: Preview (a multi sync: Open group) and Run now, as in the previews, then the menu.
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                        if (group != null) FilledTonalButton(onClick = { onOpenGroup(group.group.id) }, enabled = true, modifier = Modifier.weight(1f, fill = false)) { Text(stringResource(R.string.nway_open_group), maxLines = 1) }
+                        else FilledTonalButton(onClick = { onPreview(job) }, enabled = !isRunning, modifier = Modifier.weight(1f, fill = false)) {
+                            Icon(Icons.Filled.Visibility, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.preview))
+                        }
+                        val runLabel = stringResource(R.string.run_now)
+                        Button(
+                            onClick = { haptic(); onRun(job) }, enabled = !isRunning,
+                            modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = runLabel }.then(if (!isRunning) Modifier.themeAction(ButtonDefaults.shape) else Modifier),
+                            colors = if (!isRunning) themedButtonColors() else ButtonDefaults.buttonColors(),
+                        ) {
+                            Icon(if (group != null) Icons.Filled.Sync else Icons.Filled.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp))
+                            // One line always: "Sync now" gives way to "Sync" where the button is narrow (it wrapped mid-word).
+                            var narrow by remember { mutableStateOf(false) }
+                            Text(
+                                if (group == null) runLabel else stringResource(if (narrow) R.string.shortcut_sync_all_short else R.string.shared_sync_now),
+                                maxLines = 1, softWrap = false, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                onTextLayout = { if (group != null && !narrow && it.hasVisualOverflow) narrow = true },
+                            )
+                        }
+                        OverflowMenu(menu, enabled = !isRunning, container = jobMenuContainer(job.color), iconTint = ink ?: MaterialTheme.colorScheme.onSurfaceVariant, title = title)
+                    }
+                }
             }
+        }
+    }
+}
+
+/** The run button of a small or medium card: the sync's colour as a gradient on a tonal disc. */
+@Composable
+private fun SmallRunButton(isRunning: Boolean, controls: Brush?, ink: Color?, onClick: () -> Unit) {
+    FilledTonalIconButton(
+        onClick = onClick, enabled = !isRunning,
+        modifier = Modifier.size(40.dp).let { m -> controls?.let { m.clip(CircleShape).background(it, alpha = if (isRunning) 0.4f else 1f) } ?: m },
+        colors = if (controls != null) IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color.Transparent, contentColor = ink ?: Color.Unspecified, disabledContainerColor = Color.Transparent)
+        else IconButtonDefaults.filledTonalIconButtonColors(),
+    ) { Icon(Icons.Filled.PlayArrow, stringResource(R.string.run_now), Modifier.size(22.dp)) }
+}
+
+/** The state's mark at a card's end: its icon in the state's colour (Classic: a chevron); one that acts is a button. */
+@Composable
+private fun StatusMark(info: CardStatusInfo, tint: Color, chevron: Boolean) {
+    val click = info.onClick
+    Box(
+        Modifier.size(32.dp).clip(CircleShape)
+            .then(if (click != null) Modifier.clickable(onClickLabel = info.text, onClick = click) else Modifier)
+            .semantics { contentDescription = info.text },
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            info.live && richMotion() -> Equalizer(tint, 16.dp)
+            chevron -> Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(20.dp))
+            else -> Icon(info.icon ?: Icons.Filled.CheckCircle, null, tint = tint, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+/** The last run's figures as one quiet line of words, each opening what it counts (the preview's card has no tiles). */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun RunFigures(
+    r: SyncReport, ink: Color?, onAdded: () -> Unit, onRemoved: () -> Unit, onNotFound: () -> Unit, onTracks: (() -> Unit)?,
+    size: Int?, ofSource: Boolean,
+) {
+    @Composable
+    fun Figure(value: String, label: String, tint: Color, onClick: (() -> Unit)?) {
+        Row(
+            Modifier.clip(RoundedCornerShape(8.dp)).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 3.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            Text(value, style = MaterialTheme.typography.titleSmall.merge(TabularNumbers), color = tint)
+            Spacer(Modifier.width(4.dp))
+            Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Figure(if (r.added > 0) "+${r.added}" else "0", stringResource(R.string.stat_added), ink ?: MaterialTheme.colorScheme.primary, onAdded.takeIf { r.added > 0 })
+        Figure(if (r.removed > 0) "−${r.removed}" else "0", stringResource(R.string.stat_removed), muted, onRemoved.takeIf { r.removed > 0 })
+        Figure("${r.unmatched.size}", stringResource(R.string.stat_not_found), if (r.unmatched.isNotEmpty()) MaterialTheme.colorScheme.error else muted, onNotFound.takeIf { r.unmatched.isNotEmpty() })
+        if (size != null) Figure("$size", stringResource(if (ofSource) R.string.stat_in_source else R.string.stat_in_playlist), muted, onTracks)
+    }
+}
+
+/** A target at rest whose state says nothing of its songs not found: the chip adds them. */
+private val RESTING_OK = setOf(CardStatus.OK, CardStatus.TO_CHECK, CardStatus.EMPTY_SOURCE)
+
+/** A multi sync's targets on its card: chips with the service and a tick, its run's ring or what it lacks. */
+@Composable
+private fun GroupTargets(group: GroupCard, ink: Color?, onOpenTarget: (SyncJob) -> Unit, onOpenGroup: () -> Unit) {
+    // Each target as a small chip (its logo and how it stands), on two lines at most: the rest as "+N", which opens the group.
+    val targets = group.status.members.drop(1)
+    val shown = if (targets.size > 8) targets.take(7) else targets
+    val ctx = LocalContext.current
+    val tone = ink ?: MaterialTheme.colorScheme.onSurface
+    val chip: @Composable (String, () -> Unit, @Composable () -> Unit) -> Unit = { cd, onClick, content ->
+        androidx.compose.material3.Surface(
+            onClick = onClick, shape = RoundedCornerShape(50), color = tone.copy(alpha = 0.08f), contentColor = tone,
+            border = androidx.compose.foundation.BorderStroke(androidx.compose.ui.unit.Dp.Hairline, tone.copy(alpha = 0.18f)),
+            modifier = Modifier.heightIn(min = 32.dp).semantics { contentDescription = cd },
+        ) {
+            Row(Modifier.padding(start = 4.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) { content() }
+        }
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp), maxLines = 2) {
+        shown.forEach { m ->
+            val name = Providers.byId(m.provider)?.label(ctx) ?: m.provider
+            val now = group.run?.now?.member == m.member
+            val fraction = if (now) group.run?.fraction else null
+            val words = when {
+                now -> name
+                m.notFound > 0 && m.status in RESTING_OK -> name + " · " + stringResource(R.string.pill_not_found, m.notFound)
+                m.count > 0 && m.status == CardStatus.NOT_FOUND -> name + " · " + stringResource(R.string.pill_not_found, m.count)
+                m.status == CardStatus.OK -> name + " · " + stringResource(R.string.status_all_ok)
+                else -> name
+            }
+            chip(words, { onOpenTarget(m.job) }) {
+                ServiceLogo(Providers.byId(m.provider), 24.dp)
+                when {
+                    now -> CircularProgressIndicator(progress = { fraction ?: 0f }, modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = ink ?: MaterialTheme.colorScheme.primary)
+                    (m.count > 0 && m.status == CardStatus.NOT_FOUND) || (m.notFound > 0 && m.status in RESTING_OK) -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Icon(Icons.Filled.Warning, null, Modifier.size(14.dp), tint = Tones.warning())
+                        Text("${if (m.status == CardStatus.NOT_FOUND) m.count else m.notFound}", style = MaterialTheme.typography.labelMedium.merge(TabularNumbers), color = Tones.warning(), maxLines = 1)
+                    }
+                    m.count > 0 -> Text("${m.count}", style = MaterialTheme.typography.labelMedium.merge(TabularNumbers), maxLines = 1)
+                    m.status == CardStatus.OK -> Icon(Icons.Filled.Check, null, Modifier.size(16.dp), tint = ink ?: MaterialTheme.colorScheme.primary)
+                    else -> Icon(Icons.Filled.Remove, null, Modifier.size(16.dp))
+                }
+            }
+        }
+        if (shown.size < targets.size) chip(stringResource(R.string.nway_open_group), onOpenGroup) {
+            Text("+${targets.size - shown.size}", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 6.dp))
         }
     }
 }
@@ -1666,7 +1951,7 @@ private fun JobTile(
     val moreLabel = stringResource(R.string.more_actions)
     Box {
         Card(
-            Modifier.fillMaxWidth().testTag(JOB_TILE_TAG)
+            Modifier.fillMaxWidth().classicLift(MaterialTheme.shapes.large).testTag(JOB_TILE_TAG)
                 // Held down: with a whole list a hold is the start of a drag (the menu opens if the tile is let go
                 // where it was); with a filter on nothing is dragged, and the hold opens the menu at once.
                 .then(
@@ -1682,19 +1967,30 @@ private fun JobTile(
             val dst = Providers.byId(group?.targetProvider ?: job.target.provider)
             val accent = jobAccent(job.color)
             val accentStyle = CardAccent.resolve(job.accentStyle, data.settings.cardAccent)
+            val deco = LocalThemeStyle.cardDeco
+            val bandStyle = if (deco == CardDeco.SATIN) CardAccent.CLASSIC else accentStyle
+            val band = accent.takeIf { deco == CardDeco.TINT || deco == CardDeco.SATIN }
             // Three fixed bands, at the same height on every tile: the services and the run button on top,
             // the name (two lines kept, so a short one leaves the space under it, never above), then the status
             // and the next run. The text keeps clear of the edge and of the colour's band.
             Column(
                 // No colour of its own: the route's two brand colours, one in each corner (Settings can turn it off).
-                Modifier.then(if (routeGlowOn(job.routeGlow, accent == null, data.settings.routeGlowMode)) Modifier.routeGlow(src?.brandColor, dst?.brandColor, LocalAppDark.current) else Modifier)
-                    .cardAccent(accentStyle, accent, tile = true)
-                    .padding(start = accentStyle.startPadding(18.dp, accent), end = 12.dp, top = 12.dp, bottom = 16.dp),
+                Modifier.syncSurface(job.color, plate = true)
+                    .then(if (deco == CardDeco.TINT && routeGlowOn(job.routeGlow, accent == null, data.settings.routeGlowMode)) Modifier.routeGlow(src?.brandColor, dst?.brandColor, LocalAppDark.current) else Modifier)
+                    .cardAccent(bandStyle, band, tile = true)
+                    .padding(start = bandStyle.startPadding(18.dp, band), end = 12.dp, top = 12.dp, bottom = 16.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // A multi sync: its services overlapping, four circles at most (three and "+N"), a little
                     // smaller past two so that they fit beside the button; the one being synced wears a ring.
-                    if (group != null) GroupLogos(group.members, group.run, if (group.members.size > 2) 24.dp else 28.dp, modifier = Modifier.height(30.dp))
+                    if (deco == CardDeco.RECORD) RecordDisc(
+                        if (report != null && !report.ok && report.netError == null) MaterialTheme.colorScheme.error else accent ?: MaterialTheme.colorScheme.primary,
+                        if (isRunning) progress?.percent?.let { it / 100f }
+                        else report?.takeIf { it.sourceCount > 0 }?.let { r -> ((r.targetCount + r.added - r.removed).coerceAtLeast(0).toFloat() / r.sourceCount).coerceIn(0f, 1f) },
+                        size = 34.dp, source = src, target = dst, running = isRunning, targets = group?.members?.drop(1)?.map { Providers.byId(it.playlist.provider) }.orEmpty(),
+                    )
+                    else if (deco == CardDeco.TILE) IconTile(job.color, dst, 30.dp, multi = group != null, source = src, targets = group?.members?.drop(1)?.map { Providers.byId(it.playlist.provider) }.orEmpty())
+                    else if (group != null) GroupLogos(group.members, group.run, if (group.members.size > 2) 24.dp else 28.dp, modifier = Modifier.height(30.dp))
                     else Box(Modifier.width(46.dp).height(30.dp)) {
                         ProviderBadge(src, 28.dp, accountRing(src?.id))
                         Box(Modifier.align(Alignment.CenterEnd)) { ProviderBadge(dst, 28.dp, accountRing(dst?.id)) }
@@ -1730,7 +2026,7 @@ private fun JobTile(
                         status.text + (if (isRunning && pct != null && group == null) " · $pct%" else "") +
                             (group?.run?.progress?.takeIf { status.live }?.let { " · " + progressText(it) } ?: ""),
                         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, softWrap = false, modifier = Modifier.weight(1f, fill = false).cardMarquee(),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
                     )
                 }
                 // When it runs next, in short: only for a sync that runs by itself.
@@ -1745,7 +2041,7 @@ private fun JobTile(
                     Text(
                         if (!isRunning && next != null && job.radio == null) stringResource(R.string.tile_next_run, nextRunShort(ctx, next)) else "",
                         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, minLines = 1, softWrap = false, modifier = Modifier.cardMarquee(),
+                        maxLines = 1, minLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     // A multi sync at work: the bar with the small logo of the service being synced, as tall as the line.
                     if (group?.run != null) {
@@ -1753,7 +2049,7 @@ private fun JobTile(
                         GroupWorkBar(group.run, Modifier.fillMaxWidth().height(line).padding(end = 6.dp), logo = line)
                     } else if (isRunning) {
                         val pct = progress?.percent
-                        WorkBar(pct?.let { p -> { p / 100f } }, Modifier.fillMaxWidth().padding(end = 6.dp))
+                        WorkBar(pct?.let { p -> { p / 100f } }, Modifier.fillMaxWidth().padding(end = 6.dp), color = jobAccent(job.color) ?: MaterialTheme.colorScheme.primary)
                     }
                 }
                 if (job.favorite) Icon(Icons.Filled.Star, stringResource(R.string.favorite_badge_desc), Modifier.size(16.dp), tint = ink ?: MaterialTheme.colorScheme.tertiary)
@@ -2260,6 +2556,10 @@ fun SyncEditorScreen(
     var twoWayRemovals by rememberSaveable { mutableStateOf(job.twoWayRemovals) }
     // A playlist file (an iTunes library's) towards a server that takes ratings: its stars are copied too.
     var copyRatings by rememberSaveable { mutableStateOf(job.copyRatings) }
+    // The source's cover goes to the target, where the target takes one.
+    var copyCover by rememberSaveable { mutableStateOf(job.copyCover) }
+    // With it: a song never rated takes the stars iTunes derived from its album (#80).
+    var copyComputed by rememberSaveable { mutableStateOf(job.copyComputedRatings) }
     var policy by rememberSaveable(stateSaver = PolicySaver) { mutableStateOf(job.policy) }
     var matchingOpen by rememberSaveable { mutableStateOf(job.policy != com.xlollx.songport.model.MatchPolicy()) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -2270,7 +2570,7 @@ fun SyncEditorScreen(
     fun shape() = listOf(
         name, srcProvider, srcPlaylist?.id, linkMode, linkText, shazamMode, radioMode, radioStation, radioStream, radioHome, radioDays,
         radioStart, radioEnd, dstProvider, createNew, dstPlaylist?.id, newName, schedule, everyM, atStr, daysCsv, scheduleId.takeIf { scheduleSaved }, mirror, keepOrder, follows,
-        archive, wifiOnly, enabled, color, tagDraft.all, accentStyle, bidirectional, twoWayRemovals, policy, copyRatings,
+        archive, wifiOnly, enabled, color, tagDraft.all, accentStyle, bidirectional, twoWayRemovals, policy, copyRatings, copyComputed, copyCover,
     ).joinToString("\u0001")
     var opened by rememberSaveable { mutableStateOf(shape()) }
     /** Runs [fill] (the editor filling something in) without counting it as the user's change. */
@@ -2284,6 +2584,8 @@ fun SyncEditorScreen(
     // "Try again" in the picker asks the service once more.
     var srcReload by remember { mutableIntStateOf(0) }
     var dstReload by remember { mutableIntStateOf(0) }
+    // Clone Hero has no account to sign in to: its error is a missing songs folder, chosen here and the list loaded again.
+    val pickSrcFolder = rememberCloneHeroFolderPicker { srcReload++ }
     // A list that failed for the connection loads again by itself once it is back.
     val editorOnline = rememberOnline()
     LaunchedEffect(editorOnline) {
@@ -2299,12 +2601,35 @@ fun SyncEditorScreen(
         dstLists = Loaded.Loading
         dstLists = loadPlaylists(ctx, dstProvider, forTarget = true)
     }
+    // Synology Audio Station as the target is experimental (an undocumented interface): said once, confirmed, before it is written to.
+    var synologyAck by remember { mutableStateOf(Store.get(ctx).data.settings.synologyWriteAck) }
+    val dstIsSynology = Providers.byId(dstProvider)?.serviceId == com.xlollx.songport.providers.SynologyProvider.SERVICE
+    if (dstIsSynology && !synologyAck) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = {},
+            title = { Text(stringResource(R.string.synology_write_warning_title)) },
+            text = { Text(stringResource(R.string.synology_write_warning_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    Store.get(ctx).updateSettings { it.copy(synologyWriteAck = true) }
+                    synologyAck = true
+                }) { Text(stringResource(R.string.synology_write_understand)) }
+            },
+            dismissButton = {
+                // A target just chosen is let go; an existing sync keeps its own, and is asked again next time.
+                TextButton(onClick = { if (job.target.provider != dstProvider) { dstProvider = ""; dstPlaylist = null } else onCancel() }) { Text(stringResource(android.R.string.cancel)) }
+            },
+        )
+    }
     // The pickers' sheets: the services and what each offers, opened from the Source and Target fields.
     var srcSheet by rememberSaveable { mutableStateOf(false) }
     var dstSheet by rememberSaveable { mutableStateOf(false) }
     // "Which service?" from the Connect tile, for the source or the target (Role's name), the same chooser as Accounts › Add.
     // Liked songs to a service that can like: propose "liked songs" as the target instead of a new playlist.
     // Not on the same account: liked songs into the same liked songs would be one list synced onto itself.
+    // A Spotify-made source (daylist, Blend, Discover Weekly…) or a chart: a new sync that mirrors it starts with "The source renews itself" on.
+    val srcRenews = srcPlaylist?.let { com.xlollx.songport.sync.ChangingPlaylists.autoFollows(Providers.byId(srcProvider)?.serviceId, it.id) } == true
+    LaunchedEffect(srcPlaylist?.id) { if (isNew && mirror && !archive && !bidirectional && srcRenews) follows = true }
     LaunchedEffect(srcPlaylist?.id, dstProvider) {
         val dstObj = Providers.byId(dstProvider)
         val sid = srcPlaylist?.id
@@ -2474,7 +2799,11 @@ fun SyncEditorScreen(
             schedule = schedule, mirrorRemovals = mirror && !archive, wifiOnly = wifiOnly, enabled = enabled, policy = policy,
             keepOrder = keepOrder && !archive, color = pickedColor(color, storeNow.settings.labels), label = pickedLabel(color), tags = tagDraft.all, accentStyle = accentStyle, followsChanges = mirror && follows && !archive,
             archive = archive, shazam = shazamMode && !linkMode,
+            copyCover = copyCover,
             copyRatings = copyRatings && !linkMode && RatingWriter.offered(Providers.byId(srcProvider), Providers.byId(dstProvider)),
+            copyComputedRatings = copyComputed && copyRatings && !linkMode && RatingWriter.offered(Providers.byId(srcProvider), Providers.byId(dstProvider)),
+            // "Copy stars for the whole library" (#102) stays stars-only while it writes no playlist.
+            starsOnly = job.starsOnly && createNew && copyRatings && RatingWriter.offered(Providers.byId(srcProvider), Providers.byId(dstProvider)),
         ).let { timed(it) }
         // The other half of the pair takes only what the two share (schedule, rules, the two playlists
         // swapped); its name, ignore list, reports and order setting stay its own. A pair never removes.
@@ -2509,9 +2838,9 @@ fun SyncEditorScreen(
         onSave(main.copy(linkedJobId = reverse?.id, twoWayRemovals = removals), reverse)
     }
 
-    Scaffold(
+    ThemedScaffold(
         topBar = {
-            TopAppBar(
+            ThemedTopAppBar(
                 title = { Text(stringResource(if (isNew) R.string.editor_title_new else R.string.editor_title_edit)) },
                 navigationIcon = { IconButton(onClick = leave) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cancel)) } },
             )
@@ -2631,7 +2960,9 @@ fun SyncEditorScreen(
                             (srcLists as? Loaded.Ok)?.items, (srcLists as? Loaded.Failed)?.message, srcObj, srcPlaylist?.id,
                             onPick = { srcPlaylist = it; srcSheet = false },
                             recentIds = remember(srcProvider) { recentPlaylistIds(ctx, srcProvider) },
-                            onRetry = { srcReload++ }, onSignIn = { srcSheet = false; onConnectService() },
+                            onRetry = { srcReload++ },
+                            onSignIn = if (srcObj is com.xlollx.songport.providers.CloneHeroProvider) ({ pickSrcFolder() }) else ({ srcSheet = false; onConnectService() }),
+                            signInLabel = if (srcObj is com.xlollx.songport.providers.CloneHeroProvider) R.string.clonehero_folder_choose else R.string.sign_in_again,
                             networkError = (srcLists as? Loaded.Failed)?.network == true,
                             header = {
                                 // The radio stations and Shazam are accounts like the others (2.2): picked, they make a radio or Shazam sync.
@@ -2660,6 +2991,9 @@ fun SyncEditorScreen(
                         // The link is pasted in the sheet; the playlist it leads to is in the field above.
                     } else {
                         (srcLists as? Loaded.Failed)?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
+                        // A Spotify chart renews itself daily or weekly, as the chart's recurrence says: a new sync follows it.
+                        val chartSchedule = com.xlollx.songport.providers.SpotifyCharts.scheduleFor(srcPlaylist?.id)
+                        if (chartSchedule != null) LaunchedEffect(srcPlaylist?.id) { if (isNew) { schedule = chartSchedule; everyM = chartSchedule.minutes.toInt() } }
                         // A playlist that changes by itself (Discover Weekly, a daylist, a chart): replace or keep everything, said here.
                         val changing = srcPlaylist?.let { com.xlollx.songport.sync.ChangingPlaylists.isSelfChanging(Providers.byId(srcProvider)?.serviceId, it.name) } == true
                         if (changing) ChangesChoice(
@@ -2790,7 +3124,7 @@ fun SyncEditorScreen(
                         modifier = Modifier.tourTarget(TourTarget.EDITOR_MIRROR),
                         // Towards Liked songs, mirroring means unliking: said where the switch is.
                         help = { if (MusicProvider.isLibrary(dstPlaylist?.id) && !createNew) HelpButton(Helps.mirror, Helps.liked, label = stringResource(R.string.editor_mirror)) else HelpButton(Helps.mirror) },
-                    ) { mirror = it }
+                    ) { mirror = it; if (it && isNew && srcRenews && !bidirectional) follows = true }
                     // Into Liked songs a removal is an unlike, of everything liked there that the source lacks:
                     // said in plain words under the switch, not only behind the "?".
                     if (mirror && !archive && !createNew && dstPlaylist?.id == MusicProvider.LIKED_ID) {
@@ -2830,10 +3164,16 @@ fun SyncEditorScreen(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
+                    if (dstProviderObj != null && com.xlollx.songport.Features.coversOn(dstProviderObj)) SwitchRow(
+                        stringResource(R.string.editor_copy_cover), stringResource(R.string.editor_copy_cover_desc, dstProviderObj.label(ctx)), copyCover,
+                    ) { copyCover = it }
                     // Stars set in iTunes, kept in the playlist file: copied to a server that takes ratings.
                     if (!linkMode && RatingWriter.offered(Providers.byId(srcProvider), dstProviderObj)) SwitchRow(
                         stringResource(R.string.editor_copy_ratings), stringResource(R.string.editor_copy_ratings_desc, dstProviderObj!!.label(ctx)), copyRatings,
                     ) { copyRatings = it }
+                    if (copyRatings && !linkMode && RatingWriter.offered(Providers.byId(srcProvider), dstProviderObj)) SwitchRow(
+                        stringResource(R.string.editor_copy_computed_ratings), stringResource(R.string.editor_copy_computed_ratings_desc), copyComputed,
+                    ) { copyComputed = it }
                     // Bidirezionale: crea la sync gemella al contrario, senza rimozioni (niente cancellazioni a ping-pong).
                     val srcObj = Providers.byId(srcProvider)
                     // A public link or someone else's playlist can be read, not written: nothing to send back to.
@@ -2904,6 +3244,11 @@ fun SyncEditorScreen(
                             FilterChip(selected = policy.explicit == v, onClick = { policy = policy.copy(explicit = v) }, label = { Text(stringResource(res)) })
                         }
                     }
+                    // "Only clean" / "Only explicit": the preference above made a rule (MatchPolicy.explicitOnly).
+                    if (policy.explicit != 0) SwitchRow(
+                        stringResource(R.string.policy_explicit_only), stringResource(R.string.policy_explicit_only_desc), policy.explicitOnly,
+                        modifier = Modifier.testTag("policy_explicit_only"),
+                    ) { policy = policy.copy(explicitOnly = it) }
                     SwitchRow(stringResource(R.string.policy_same_album), stringResource(R.string.policy_same_album_desc), policy.sameAlbum, help = { HelpButton(Helps.sameAlbum) }) { policy = policy.copy(sameAlbum = it) }
                     SwitchRow(stringResource(R.string.policy_studio), stringResource(R.string.policy_studio_desc), policy.studioOnly) { policy = policy.copy(studioOnly = it) }
                     // #81: artists each service writes otherwise (周杰倫, Jay Chou): title, length and album decide.
@@ -3485,59 +3830,6 @@ private fun StatListSheet(list: StatList, onDismiss: () -> Unit) {
     }
 }
 
-/**
- * A long line on a sync's card: it can be dragged sideways, and on its own it glides to the end and back,
- * pausing at each end, slowly. A short line stays still. A drag stops the gliding for a while; a card
- * scrolled away and back starts again from the beginning (basicMarquee stayed stuck half-way there).
- * An edge with more of the line beyond it fades out.
- * With animations turned off in Android, only the drag.
- */
-@Composable
-internal fun Modifier.cardMarquee(): Modifier {
-    val state = rememberScrollState()
-    val ctx = LocalContext.current
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val animate = remember { android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f }
-    LaunchedEffect(state.maxValue, animate) {
-        if (!animate || state.maxValue <= 0) return@LaunchedEffect
-        val pxPerSecond = with(density) { 32.dp.toPx() }
-        var pause = 1500L
-        while (true) {
-            kotlinx.coroutines.delay(pause)
-            pause = 1500L
-            val target = if (state.value < state.maxValue / 2) state.maxValue else 0
-            val ms = (kotlin.math.abs(target - state.value) / pxPerSecond * 1000).toInt().coerceAtLeast(300)
-            try {
-                state.animateScrollTo(target, androidx.compose.animation.core.tween(ms, easing = androidx.compose.animation.core.LinearEasing))
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // The finger took over: wait a little longer before gliding again from where it left.
-                if (!coroutineContext[kotlinx.coroutines.Job]!!.isActive) throw e
-                pause = 4000L
-            }
-        }
-    }
-    // Faded at an edge with more text beyond it: a line part-way through its glide showed cut at its
-    // start (") · Brani preferiti"), as if hidden under the logos beside it.
-    return this.graphicsLayer(compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen)
-        .drawWithContent {
-            drawContent()
-            val fade = 16.dp.toPx().coerceAtMost(size.width / 4)
-            val rtl = layoutDirection == LayoutDirection.Rtl
-            // Scrolled from its start: text hidden at the leading edge; short of its end: at the trailing one.
-            val hiddenLeft = if (rtl) state.value < state.maxValue else state.value > 0
-            val hiddenRight = if (rtl) state.value > 0 else state.value < state.maxValue
-            if (hiddenLeft) drawRect(
-                Brush.horizontalGradient(listOf(Color.Transparent, Color.Black), startX = 0f, endX = fade),
-                size = androidx.compose.ui.geometry.Size(fade, size.height), blendMode = androidx.compose.ui.graphics.BlendMode.DstIn,
-            )
-            if (hiddenRight) drawRect(
-                Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), startX = size.width - fade, endX = size.width),
-                topLeft = Offset(size.width - fade, 0f), size = androidx.compose.ui.geometry.Size(fade, size.height),
-                blendMode = androidx.compose.ui.graphics.BlendMode.DstIn,
-            )
-        }
-        .horizontalScroll(state)
-}
 
 /** What a sync's card says about it: a few words, their tone, an icon, and what a tap does (if anything). */
 private class CardStatusInfo(val text: String, val tone: Tone, val icon: ImageVector?, val live: Boolean = false, val onClick: (() -> Unit)? = null)
@@ -3653,4 +3945,114 @@ private fun EmptySyncs(ctx: android.content.Context, onIdea: (Idea) -> Unit, onT
             secondaryLabel = stringResource(R.string.tour_offer), onSecondary = onTour,
         )
     }
+}
+
+/** The pinned Sync-all row's scrim: the page's colour, fading out at its lower edge. */
+@Composable
+private fun pinnedScrim(): Brush {
+    val page = LocalThemeLook.current.tokens.pageTop?.takeIf { LocalThemeLook.current.material != Material.NONE } ?: MaterialTheme.colorScheme.background
+    return Brush.verticalGradient(0f to page, 0.75f to page.copy(alpha = 0.94f), 1f to page.copy(alpha = 0f))
+}
+
+/** A large card's last runs as the previews draw them: a label, then ten equal blocks (a failed run red, the rest still to come). */
+@Composable
+private fun HistoryStrip(history: List<SyncReport>, color: Color, label: String, square: Boolean) {
+    val runs = history.takeLast(10)
+    val shape = RoundedCornerShape(if (square) 2.dp else 4.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.semantics(mergeDescendants = true) {}) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (i in 0 until 10) {
+                val r = runs.getOrNull(i)
+                Box(
+                    Modifier.weight(1f).height(if (square) 12.dp else 16.dp).clip(shape)
+                        .background(when { r == null -> MaterialTheme.colorScheme.surfaceContainerHighest; r.ok -> color.copy(alpha = 0.85f); else -> MaterialTheme.colorScheme.error }),
+                )
+            }
+        }
+    }
+}
+
+/** The header's "Sync all": a round button beside the bell and the cup; at work, a ring with how many run. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun HeaderSyncAll(tally: SyncState.Tally, onClick: () -> Unit) {
+    val haptic = rememberConfirmHaptic()
+    val runningCount = tally.total
+    val busy = runningCount > 0
+    val painted = !busy && themeActionBrush() != null
+    val words = when {
+        tally.allPaused -> pluralStringResource(R.plurals.syncs_paused, runningCount, runningCount)
+        tally.somePaused -> stringResource(R.string.syncs_running_paused, tally.running, tally.paused)
+        busy -> pluralStringResource(R.plurals.syncs_running, runningCount, runningCount)
+        else -> stringResource(R.string.sync_all)
+    }
+    // A round button the size of the bell and the cup: its words for TalkBack and on a long press.
+    androidx.compose.material3.TooltipBox(
+        positionProvider = androidx.compose.material3.TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(words) } },
+        state = androidx.compose.material3.rememberTooltipState(),
+    ) {
+        Box(
+            Modifier.size(48.dp).clip(CircleShape).testTag(HEADER_SYNC_ALL_TAG)
+                .clickable(role = Role.Button, onClickLabel = words) { if (!busy || tally.allPaused) haptic(); onClick() }
+                .semantics { contentDescription = words },
+            contentAlignment = Alignment.Center,
+        ) {
+            androidx.compose.material3.Surface(
+                modifier = Modifier.size(40.dp).then(if (painted) Modifier.themeAction(CircleShape) else Modifier),
+                shape = CircleShape,
+                color = if (busy) MaterialTheme.colorScheme.secondaryContainer else themeActionContainer(),
+                contentColor = if (busy) MaterialTheme.colorScheme.onSecondaryContainer else onThemeAction(),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    when {
+                        tally.allPaused -> Icon(Icons.Filled.Pause, null, Modifier.size(20.dp))
+                        busy -> {
+                            CircularProgressIndicator(Modifier.fillMaxSize().padding(3.dp), strokeWidth = 2.5.dp, color = MaterialTheme.colorScheme.primary)
+                            Text("$runningCount", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        }
+                        else -> Icon(Icons.Filled.Sync, null, Modifier.size(22.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The header's Sync all, and the list's ⋮ and magnifier (for the UI tests). */
+const val HEADER_SYNC_ALL_TAG = "header-sync-all"
+const val SYNCS_MENU_TAG = "syncs-menu"
+const val SYNC_SEARCH_OPEN_TAG = "sync-search-open"
+
+/** The list's menu on its status line: what the cards show (the "?"), select syncs, cards or tiles. */
+@Composable
+private fun SyncsListMenu(canSelect: Boolean, viewToggle: Boolean, minimal: Boolean, onSelect: () -> Unit, onToggleView: () -> Unit) {
+    val help = LocalHelpButtons.current
+    if (!help && !canSelect && !viewToggle) return
+    var open by remember { mutableStateOf(false) }
+    var helpOpen by rememberSaveable { mutableStateOf(false) }
+    val helpName = stringResource(R.string.help_cards_title)
+    val helpCd = stringResource(R.string.help_cd, helpName)
+    Box {
+        IconButton(onClick = { open = true }, modifier = Modifier.size(48.dp).testTag(SYNCS_MENU_TAG)) {
+            Icon(Icons.Filled.MoreVert, stringResource(R.string.syncs_menu), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (help) androidx.compose.material3.DropdownMenuItem(
+                text = { Text(helpName) }, onClick = { open = false; helpOpen = true },
+                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.HelpOutline, null) },
+                modifier = Modifier.semantics { contentDescription = helpCd },
+            )
+            if (canSelect) androidx.compose.material3.DropdownMenuItem(
+                text = { Text(stringResource(R.string.bulk_select_syncs)) }, onClick = { open = false; onSelect() },
+                leadingIcon = { Icon(Icons.Outlined.CheckCircle, null) }, modifier = Modifier.testTag(SELECT_SYNCS_TAG),
+            )
+            if (viewToggle) androidx.compose.material3.DropdownMenuItem(
+                text = { Text(stringResource(if (minimal) R.string.syncs_view_cards else R.string.syncs_view_tiles)) }, onClick = { open = false; onToggleView() },
+                leadingIcon = { Icon(if (minimal) Icons.Filled.ViewAgenda else Icons.Filled.GridView, null) },
+            )
+        }
+    }
+    if (helpOpen) HelpSheet(helpName, CARD_HELP.toList()) { helpOpen = false }
 }

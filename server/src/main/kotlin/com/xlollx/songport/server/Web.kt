@@ -12,6 +12,7 @@ import com.xlollx.songport.providers.DeezerProvider
 import com.xlollx.songport.providers.JellyfinProvider
 import com.xlollx.songport.providers.LastFmProvider
 import com.xlollx.songport.providers.LocalFilesProvider
+import com.xlollx.songport.providers.PlexProvider
 import com.xlollx.songport.providers.MusicProvider
 import com.xlollx.songport.providers.OAuthProvider
 import com.xlollx.songport.providers.Providers
@@ -32,9 +33,25 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.Executors
 
 /** A page this person's permissions on a shared server leave out (Permissions.kt). */
+/**
+ * The threads that answer the pages: up to [max] at once (a page that waits for a slow service holds
+ * one), the rest queued; idle ones end after a minute. It was 8 fixed: a few slow pages and every
+ * other one, /health too, waited.
+ */
+internal fun pagesExecutor(max: Int): java.util.concurrent.ExecutorService =
+    java.util.concurrent.ThreadPoolExecutor(max, max, 60, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue())
+        .apply { allowCoreThreadTimeOut(true) }
+
+/**
+ * "The server's time: 14:05 (Europe/Rome)": the clock the schedules run on. In Docker without TZ it
+ * is UTC, and a sync set for 07:30 would run at another hour than the person meant.
+ */
+internal fun serverClock(now: java.time.ZonedDateTime = java.time.ZonedDateTime.now()): String =
+    "The server's time: ${now.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))} (${now.zone.id})" +
+        if (now.offset.totalSeconds == 0 && now.zone.normalized() is java.time.ZoneOffset) ". Another zone? Set TZ in the container (docs: Docker › Settings)." else ""
+
 internal const val NOT_ALLOWED = """<div class="card"><p>This is not turned on for you on this server: ask its admin, on the Users page.</p><p><a href="/">Back</a></p></div>"""
 
 /** The largest request body accepted: a playlist file is far smaller. */
@@ -53,6 +70,22 @@ internal fun sameOrigin(header: (String) -> String?, baseUrl: String): Boolean {
     header("Sec-Fetch-Site")?.let { return it == "same-origin" || it == "none" }
     header("Referer")?.let { return hostOf(it) in allowed }
     return true
+}
+
+/**
+ * True when [host] (a Host header, with or without its port) is a name a web page cannot point at
+ * this server through DNS rebinding: an IP address, localhost, a name without dots (the container's,
+ * the NAS's), a name of a local domain (.local, .lan, .home.arpa, .internal), or one of [extra].
+ * No Host at all is not a browser's request.
+ */
+internal fun localName(host: String?, extra: Set<String> = emptySet()): Boolean {
+    val h = host?.trim()?.lowercase() ?: return true
+    val name = (if (h.startsWith("[")) h.substringBefore(']') + "]" else h.substringBefore(':')).trimEnd('.')
+    if (name.isEmpty()) return true
+    if (name.startsWith("[")) return name.drop(1).dropLast(1).let { it.isNotEmpty() && it.all { c -> c.isDigit() || c in "abcdef:." } }
+    if (Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(name)) return true
+    return '.' !in name || name == "localhost" || listOf(".localhost", ".local", ".lan", ".home.arpa", ".internal").any { name.endsWith(it) } ||
+        extra.any { it.trim().lowercase().substringBefore(':').trimEnd('.') == name }
 }
 
 /**
@@ -83,6 +116,9 @@ class Web(
     /** Jellyfin Quick Connect codes waiting for their approval (AccountsWeb.kt). */
     internal val quickConnects = QuickConnects()
 
+    /** Plex "Sign in with Plex" PINs waiting for their approval (PlexSignInWeb.kt). */
+    internal val plexSignIns = PlexSignIns()
+
     /** The addresses a desktop install answers to; null (a server) answers to any. */
     @Volatile private var localHosts: Set<String>? = null
 
@@ -90,7 +126,13 @@ class Web(
      * A server without a password that the network can reach (not Desktop, which answers this
      * computer only): anyone there opens its pages. It does not hand out the sign-ins, sealed or not.
      */
-    internal val unprotected: Boolean get() = password == null && localHosts == null
+    internal val unprotected: Boolean get() = password == null && localHosts == null && account == null
+
+    /** False on Desktop for a browser Trackhop did not open itself (LocalOwner): another user or program of the computer. */
+    internal fun ownerHere(r: Req): Boolean = localHosts == null || LocalOwner.isOwner(r.ex.requestHeaders["Cookie"])
+
+    /** Without a password: the names this server answers to besides IP addresses and local ones (SONGPORT_URL's host, SONGPORT_HOSTS). */
+    @Volatile internal var extraHosts: Set<String> = emptySet()
 
     /**
      * Serves the pages on [port] (0: any free port, for tests); returns the running server.
@@ -102,7 +144,7 @@ class Web(
         val address = if (loopbackOnly) InetSocketAddress(InetAddress.getLoopbackAddress(), port) else InetSocketAddress(port)
         val server = HttpServer.create(address, 0)
         if (loopbackOnly) server.address.port.let { p -> localHosts = setOf("127.0.0.1:$p", "localhost:$p") }
-        server.executor = Executors.newFixedThreadPool(8)
+        server.executor = pagesExecutor(32)
         server.createContext("/", handler())
         server.start()
         env.log("web", "listening on port ${server.address.port}, reachable as ${env.baseUrl}")
@@ -142,17 +184,25 @@ class Web(
     private fun handle(ex: HttpExchange) {
         // An encrypted set-up waiting for its password or its confirmation does not outlive its minutes (ConfigWeb.kt).
         Pending.expire()
-        val path = ex.requestURI.path.trim('/').split('/').filter { it.isNotEmpty() }.map { decode(it) }
+        // Split as sent, then each piece decoded once: "%2F" stays inside its piece, "%252F" is never a "/".
+        val path = ex.requestURI.rawPath.trim('/').split('/').filter { it.isNotEmpty() }.map { decode(it) }.let { p ->
+            // Behind a sub-path (SONGPORT_URL=https://host/trackhop): a proxy that keeps the prefix is fine too.
+            if (prefixSegments.isNotEmpty() && p.take(prefixSegments.size) == prefixSegments) p.drop(prefixSegments.size) else p
+        }
         // Health checks (Docker, a reverse proxy) need no password.
         localHosts?.let { hosts ->
             if (ex.requestHeaders.getFirst("Host")?.lowercase() !in hosts) return send(ex, 403, "Unknown host", "text/plain")
         }
-        if (path == listOf("health")) return send(ex, 200, "ok", "text/plain")
+        // "ok" as always; 503 only when the minute loop has stopped turning (Runner.lastTick): the
+        // pages still answer, but nothing scheduled would run until a restart.
+        if (path == listOf("health")) return if (runner.schedulerHealthy()) send(ex, 200, "ok", "text/plain")
+            else send(ex, 503, "scheduler stalled: no turn of the minute loop since ${runner.lastTick?.let { java.time.Instant.ofEpochMilli(it) }}", "text/plain")
         // The installable app's manifest, icons and service worker (Pwa.kt): nothing private, and the
         // browser fetches them on its own, without the password.
         if (path.size == 1 && path[0] in Pwa.files && ex.requestMethod.uppercase() == "GET") {
-            val (bytes, type) = Pwa.file(path[0]) ?: return send(ex, 404, "Not found", "text/plain")
+            val (bytes0, type) = Pwa.file(path[0]) ?: return send(ex, 404, "Not found", "text/plain")
             ex.responseHeaders.set("Content-Type", type)
+            val bytes = if (type.startsWith("image/") || urlPrefix.isEmpty()) bytes0 else String(bytes0, Charsets.UTF_8).replace("\"/", "\"$urlPrefix/").replace("href=\"/\"", "href=\"$urlPrefix/\"").toByteArray()
             ex.responseHeaders.set("Cache-Control", if (path[0] == "sw.js") "no-cache" else "max-age=86400")
             ex.sendResponseHeaders(200, bytes.size.toLong())
             return ex.responseBody.use { it.write(bytes) }
@@ -166,6 +216,11 @@ class Web(
         if (path.size >= 2 && path[0] == "api" && path[1] == "v1") return api(ex, ex.requestMethod.uppercase(), path, parseForm(ex.requestURI.rawQuery ?: ""))
         // The MCP tools for AI assistants (McpWeb.kt): the API's token too.
         if (path == listOf("mcp")) return mcp(ex)
+        // The pages of a server without a password answer only to the names a home network uses: a web
+        // page pointing its own domain at this server (DNS rebinding) is refused. The API above has its token.
+        if (password == null && localHosts == null && account == null && !localName(ex.requestHeaders.getFirst("Host"), extraHosts)) {
+            return send(ex, 403, "Unknown host. Without SONGPORT_PASSWORD, Trackhop answers only to an IP address, localhost or a local name: set SONGPORT_PASSWORD, or add this name to SONGPORT_HOSTS.", "text/plain")
+        }
         if (!authorized(ex)) {
             ex.responseHeaders.add("WWW-Authenticate", "Basic realm=\"Trackhop\", charset=\"UTF-8\"")
             return send(ex, 401, "Password required", "text/plain")
@@ -185,6 +240,7 @@ class Web(
         val form = parts?.fields ?: raw.toMap()
         val r = Req(ex, method, path, parseForm(ex.requestURI.rawQuery ?: ""), form, parts?.files.orEmpty(), raw)
         currentPath.set(path.joinToString("/"))
+        Look.current.set(Look.style(env))
         when {
             path.isEmpty() -> home(r)
             path == listOf("style.css") -> send(ex, 200, Html.CSS, "text/css")
@@ -192,21 +248,30 @@ class Web(
             path == listOf("callback") -> callback(r)
             path == listOf("quit") && onQuit != null && method == "POST" -> quit(r, onQuit)
             path == listOf("show") && onShow != null && method == "POST" -> { onShow(); send(ex, 200, "ok", "text/plain") }
+            // Desktop: the window or the browser Trackhop opened itself, made the owner's for this run (LocalOwner).
+            path == listOf("unlock") && localHosts != null && method == "GET" -> {
+                LocalOwner.redeem(r.query["c"])?.let { ex.responseHeaders.add("Set-Cookie", it) }
+                redirect(ex, "/")
+            }
             path[0] == "connectors" -> connectors(r, path.drop(1))
             // Before files/<name>: the playlist files all end in .csv, so "try" is never one.
             path == listOf("files", "try") && method == "POST" -> tryPatterns(r)
             path == listOf("files", "bulk") && method == "POST" -> bulkFiles(r)
             path == listOf("files", "text") && method == "POST" -> pasteText(r)
+            path == listOf("files", "stars") && method == "POST" -> libraryStars(r)
             path == listOf("files", "library") && method == "GET" -> libraryPage(r)
             path == listOf("files", "library") && method == "POST" -> libraryAdd(r)
+            path == listOf("files", "library", "filter") && method == "POST" -> libraryFilter(r)
             path.size == 2 && path[0] == "files" && method == "GET" -> download(r, path[1])
             path.size == 2 && path[0] == "files" && method == "POST" -> fileAction(r, path[1])
             path == listOf("files") && method == "POST" -> upload(r)
             path[0] == "tools" -> tools(r, path.drop(1))
             path == listOf("settings") -> settingsPage(r)
+            path == listOf("settings", "reset") && edition == Html.Edition.DESKTOP -> resetPage(r)
             path == listOf("settings", "notifications") -> notificationsPage(r)
             path == listOf("notifications") -> notificationHistoryPage(r)
             path == listOf("settings", "schedules") -> schedulesPage(r)
+            path == listOf("settings", "blocklist") -> blocklistPage(r)
             path == listOf("tofix") -> toFixPage(r)
             path[0] == "playlists" -> playlists(r, path.drop(1))
             path[0] == "syncs" -> syncs(r, path.drop(1))
@@ -216,14 +281,26 @@ class Web(
         }
     }
 
+    /** Wrong passwords, per client and account, with a wait that grows (LoginLimit.kt, #17). */
+    private val failures = LoginLimit()
+
     private fun authorized(ex: HttpExchange): Boolean {
         val pw = password ?: return true
         val header = ex.requestHeaders.getFirst("Authorization") ?: return false
         if (!header.startsWith("Basic ")) return false
+        val account = user.orEmpty()
+        // A browser that signed in before has its own count: a guesser on the same address does not keep it waiting.
+        val client = KnownBrowser.client(ex, pw, account)
+        if (failures.waitMs(client, account) > 0) return false
         val decoded = runCatching { String(Base64.getDecoder().decode(header.substring(6)), StandardCharsets.UTF_8) }.getOrNull() ?: return false
         val given = decoded.substringAfter(':', "")
         val nameOk = user == null || decoded.substringBefore(':').trim().equals(user, ignoreCase = true)
-        return MessageDigest.isEqual(given.toByteArray(), pw.toByteArray()) && nameOk
+        val ok = MessageDigest.isEqual(given.toByteArray(), pw.toByteArray()) && nameOk
+        if (ok) {
+            failures.succeeded(client, account)
+            KnownBrowser.issue(ex, pw, account, env.baseUrl.startsWith("https://"))?.let { ex.responseHeaders.add("Set-Cookie", it) }
+        } else failures.failed(client, account, decoded)
+        return ok
     }
 
 
@@ -236,7 +313,7 @@ class Web(
     private fun parseForm(body: String): Map<String, String> = parsePairs(body).toMap()
 
     internal fun send(ex: HttpExchange, code: Int, body: String, type: String = "text/html") {
-        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        val bytes = (if (type == "text/html") withPrefix(body) else body).toByteArray(StandardCharsets.UTF_8)
         ex.responseHeaders.set("Content-Type", "$type; charset=utf-8")
         ex.responseHeaders.set("Cache-Control", "no-store")
         ex.responseHeaders.set("X-Frame-Options", "DENY")
@@ -258,15 +335,27 @@ class Web(
     }
 
     internal fun redirect(ex: HttpExchange, to: String) {
-        ex.responseHeaders.set("Location", to)
+        ex.responseHeaders.set("Location", if (to.startsWith("/") && !to.startsWith("//")) urlPrefix + to else to)
         ex.sendResponseHeaders(303, -1)
+    }
+
+    /** The path of SONGPORT_URL ("/trackhop"), or "" when Trackhop is at the root of its address. */
+    private val urlPrefix: String get() = runCatching { java.net.URI(env.baseUrl).path.orEmpty().trimEnd('/') }.getOrDefault("")
+    private val prefixSegments: List<String> get() = urlPrefix.split('/').filter { it.isNotEmpty() }
+
+    /** Root-relative links, forms and images of a page get the sub-path in front. */
+    internal fun withPrefix(html: String): String {
+        val p = urlPrefix
+        return if (p.isEmpty()) html else html.replace(Regex("""\b(href|src|action|data-poll)=(["'])/(?!/)"""), "$1=$2$p/")
+            .replace(Regex("""\b(fetch|register)\((["'])/(?!/)"""), "$1($2$p/")
+            .replace("location.href=j.next", "location.href=(j.next.charAt(0)==='/'?'$p':'')+j.next")
     }
 
     /** "Trackhop server" or "Trackhop Desktop". */
     internal val productName: String get() = edition.product
 
     internal fun page(title: String, body: String, refresh: Int? = null, wide: Boolean = false) =
-        Html.page(title, body, version, refresh, edition, currentPath.get().orEmpty(), account, theme = Theme.of(env), banner = updateBanner() + storageBanner() + offlineBanner(), wide = wide)
+        Html.page(title, body, version, refresh, edition, currentPath.get().orEmpty(), account, theme = Theme.of(env), look = Look.attrs(env), banner = updateBanner() + storageBanner() + offlineBanner(), wide = wide)
 
     /**
      * A friendly error page, in the server's language: what happened in plain words and where to go
@@ -430,7 +519,7 @@ class Web(
             last.error != null && last.netError != null -> """<span class="net">☁︎ ${h(last.error)}</span>"""
             last.error != null -> """<span class="err">${h(last.error)}</span>"""
             else -> """<span class="ok">+${last.added} −${last.removed}</span>""" + ratingsSet(last.ratingsSet) + FreshnessServer.badge(env, job) +
-                (if (last.unmatched.isNotEmpty()) """ <span class="muted">· ${last.unmatched.size} not found</span>""" else "") +
+                (if (last.unmatched.isNotEmpty()) """ <span class="muted">· ${notFoundLabel(job, last.unmatched.size)}</span>""" else "") +
                 (if (last.sourceEmpty && job.radio == null) """ <span class="err">· the source is empty</span>""" else "") +
                 (if (last.hasReview()) """ · <a href="/syncs/${q(job.id)}/review/${q(last.id)}">Review</a>""" else "") +
                 // Removals the last run held back: seen and confirmed on their own page, for one run.
@@ -456,7 +545,7 @@ class Web(
 <div>
 <span class="badge">${h(if (radio != null) com.xlollx.songport.sync.RadioTitles.describe(radio) else com.xlollx.songport.sync.Timing.describe(job))}</span>${if (job.archive) " <span class=\"badge\">keeps every track</span>" else if (job.mirrorRemovals) " <span class=\"badge\">mirror</span>" else ""}${if (job.linkedJobId?.let { env.store.job(it) } != null) " <span class=\"badge\">two-way${if (job.twoWayRemovals) ", removals too" else ""}</span>" else ""}${if (!job.enabled) " <span class=\"badge\">${job.scheduledOn?.let { "off, scheduled on ${h(it)}" } ?: "off"}</span>" else ""}$groups
 <span class="muted">Last run ${Html.date(job.lastRunEpoch)}$next</span>$onAir
-<div class="row"><div>$status</div><div class="actions">${if (isRunning) Html.postButton("/syncs/${q(job.id)}/stop", "Stop", "secondary") else Html.postButton("/syncs/${q(job.id)}/run", if (env.marks.interrupted(RunMarks.SYNC, job.id) != null) "Retry" else "Run now")}${if (!isRunning && last?.targetShrunkFrom?.let { it > 0 } == true) " " + Html.postButton("/syncs/${q(job.id)}/run-anyway", if (last?.targetEmptied == true) "Rebuild" else "Sync anyway", "secondary") else ""}$download$moves</div></div></div></div>"""
+<div class="row"><div>$status</div><div class="actions">${if (isRunning) Html.postButton("/syncs/${q(job.id)}/stop", "Stop", "secondary") else Html.postButton("/syncs/${q(job.id)}/run", if (env.marks.interrupted(RunMarks.SYNC, job.id) != null) "Retry" else "Run now")}${if (!isRunning && last?.targetShrunkFrom?.let { it > 0 } == true) " " + Html.postButton("/syncs/${q(job.id)}/run-anyway", if (last?.targetEmptied == true) "Rebuild" else "Sync anyway", "secondary") else ""}${if (!isRunning && last?.copyFailed == true) " " + Html.postButton("/syncs/${q(job.id)}/run-anyway", env.text("preview_copy_failed_confirm", label(job.target.provider)), "secondary") else ""}$download$moves</div></div></div></div>"""
     }
 
     private fun progressText(jobId: String): String {
@@ -488,7 +577,7 @@ class Web(
             """<label class="check" style="display:inline-flex;margin-right:10px"><input type="checkbox" name="day" value="${i + 1}"${if ((i + 1) in ticked) " checked" else ""}> $d</label>"""
         }.joinToString("")
         return """<label>Runs</label><select name="every">$steps</select>
-<label>At (for daily or longer, or on the days below)</label><input type="time" name="at" value="${h(job?.at ?: "09:00")}">
+<label>At (for daily or longer, or on the days below)</label><input type="time" name="at" value="${h(job?.at ?: "09:00")}"><p class="muted">${serverClock()}</p>
 <label>On these days (weekly: the day ticked, today if none; otherwise optional)</label><div>$days</div>"""
     }
 
@@ -510,7 +599,7 @@ class Web(
 ${choice("add", "Only add new tracks: what the destination already has stays")}
 ${choice("mirror", "Copy the latest version (replace): tracks removed from the source are removed from the destination")}
 ${choice("archive", "Keep every track (archive): nothing is ever removed, only new tracks are added, at the end. For Discover Weekly, Release Radar, a daylist or a chart")}
-<label class="check"><input type="checkbox" name="follows"${if (job?.followsChanges == true) " checked" else ""}> With the latest version: the source changes by itself (a daylist, Discover Weekly), big removals need no confirmation</label>"""
+<label class="check"><input type="checkbox" name="follows"${if (job?.followsChanges == true) " checked" else ""}> The source renews itself (daylist, Blend, Discover Weekly): the destination becomes its new version each time, big removals need no confirmation. Turned on by itself for a new sync of a Spotify-made playlist.</label>"""
     }
 
     /**
@@ -539,11 +628,39 @@ $removals"""
      */
     internal fun ratingsField(job: SyncJob?, src: MusicProvider?, dst: MusicProvider?): String =
         if (!RatingWriter.offered(src, dst)) "" else """
-<input type="hidden" name="ratings" value="1"><label class="check"><input type="checkbox" name="copyRatings"${if (job?.copyRatings == true) " checked" else ""}> Copy star ratings <span class="muted">(songs and albums rated in iTunes)</span></label>"""
+<input type="hidden" name="ratings" value="1"><label class="check"><input type="checkbox" name="copyRatings"${if (job?.copyRatings == true) " checked" else ""}> Copy star ratings <span class="muted">(songs and albums rated in iTunes)</span></label>
+<label class="check"><input type="checkbox" name="copyComputedRatings"${if (job?.copyComputedRatings == true) " checked" else ""}> Copy album-derived stars too <span class="muted">(with the one above: a song you never rated takes the stars iTunes shows hollow, from its album)</span></label>"""
+
+    /** "Copy the cover" on a sync's form, where the target takes a cover ([com.xlollx.songport.Features.coversOn]); nothing otherwise. */
+    internal fun coverField(job: SyncJob?, dst: MusicProvider?): String =
+        if (dst == null || !com.xlollx.songport.Features.coversOn(dst)) "" else
+            """<input type="hidden" name="cover" value="1"><label class="check"><input type="checkbox" name="copyCover"${if (job?.copyCover != false) " checked" else ""}> Copy the cover <span class="muted">(the source's picture goes to the target)</span></label>"""
+
+    internal fun withCover(job: SyncJob, r: Req): SyncJob =
+        if (r.form["cover"] == "1") job.copy(copyCover = r.form["copyCover"] == "on") else job
 
     /** [job] with "Copy star ratings" as its form says, when the form offered it ([ratingsField]). */
     internal fun withRatings(job: SyncJob, r: Req): SyncJob =
-        if (r.form["ratings"] == "1") job.copy(copyRatings = r.form["copyRatings"] == "on") else job
+        if (r.form["ratings"] == "1") job.copy(copyRatings = r.form["copyRatings"] == "on", copyComputedRatings = r.form["copyRatings"] == "on" && r.form["copyComputedRatings"] == "on") else job
+
+    /**
+     * "Search again the N not found" (#103), as the app's "Retry the N": on the latest finished run
+     * of [job] with songs not found, when it is not running. A miss is otherwise remembered for a month.
+     */
+    internal fun retryNotFoundButton(job: SyncJob, rep: com.xlollx.songport.model.SyncReport, running: Boolean): String {
+        val n = rep.unmatchedTracks.size
+        if (n == 0 || running || job.radio != null) return ""
+        val latest = env.store.data.reports.filter { it.jobId == job.id && !it.partial }.maxByOrNull { it.startedEpoch }
+        if (latest?.id != rep.id) return ""
+        return " " + Html.postButton("/syncs/${q(job.id)}/retry-not-found", if (n == 1) "Search again the 1 not found" else "Search again the $n not found", "secondary")
+    }
+
+    /**
+     * "N not found" of a run: towards the user's own server the figure links to Tools › Missing on my
+     * server, on that sync (what the run could not find is that list's content); plain text otherwise.
+     */
+    internal fun notFoundLabel(job: SyncJob, n: Int): String =
+        if (com.xlollx.songport.sync.Wanted.isServer(job.target.provider)) """<a href="/tools/wanted?sync=${q(job.id)}">$n not found</a>""" else "$n not found"
 
     /** A run's ratings set, after its added and removed figures; nothing when none. */
     internal fun ratingsSet(n: Int): String = if (n > 0) """ <span class="muted">· ★ $n ${if (n == 1) "rating" else "ratings"} set</span>""" else ""
@@ -554,6 +671,17 @@ $removals"""
         val mirror = mode == "mirror"
         return job.copy(mirrorRemovals = mirror, followsChanges = mirror && r.form["follows"] == "on", archive = mode == "archive")
     }
+
+    /**
+     * A new sync that mirrors a Spotify-made playlist or a chart starts with "The source renews itself" on
+     * ([com.xlollx.songport.sync.ChangingPlaylists.autoFollows]), unless the form said "follows" itself.
+     */
+    internal fun withAutoFollows(job: SyncJob, form: Map<String, String> = emptyMap()): SyncJob =
+        if ("follows" !in form && job.mirrorRemovals && !job.archive && !job.followsChanges && job.linkedJobId == null &&
+            com.xlollx.songport.sync.ChangingPlaylists.autoFollows(job.source.provider.substringBefore('@'), job.source.playlistId)) job.copy(followsChanges = true) else job
+
+    internal fun sourceRenews(job: SyncJob): Boolean =
+        com.xlollx.songport.sync.ChangingPlaylists.renewsItself(job.source.provider.substringBefore('@'), job.source.playlistId, job.source.playlistName)
 
     /** A sync with the timing read from its form. */
     internal fun withTiming(job: SyncJob, r: Req): SyncJob {
@@ -608,9 +736,12 @@ $removals"""
         val back = "/connectors/${q(provider.id)}"
         // The Quick Connect code's page only shows what was asked for: the POST that asked changed things.
         if (rest.drop(1) == listOf("quickconnect") && r.method == "GET") return quickConnectPage(r, provider)
+        if (rest.drop(1) == listOf("plexsignin") && r.method == "GET") return plexSignInPage(r, provider)
         // Every action changes something: POST only, so a link or an image on another site can't.
         if (rest.size > 1 && r.method != "POST") return send(r.ex, 405, page("Not allowed", "<p><a href=\"$back\">Back</a></p>"))
         if (rest.size == 3 && rest[1] == "quickconnect" && rest[2] == "poll") return quickConnectPoll(r, provider)
+        if (rest.size == 3 && rest[1] == "plexsignin" && rest[2] == "poll") return plexSignInPoll(r, provider)
+        if (rest.size == 3 && rest[1] == "plexsignin" && rest[2] == "pick") return plexSignInPick(r, provider)
         when (rest.getOrNull(1)) {
             null -> connectorPage(r, provider)
             // Test the connection (ConnectionTestWeb.kt): three calls, read only.
@@ -638,6 +769,7 @@ $removals"""
                 if (provider is CredentialsProvider) {
                     // The API key form (OpenSubsonic) posts mode=apikey: the key, no user or password.
                     val byKey = r.form["mode"] == "apikey" && provider.loginForm.offersApiKey
+                    (internalAddressProblem(r.form["url"]) ?: internalAddressProblem(r.form["url2"]))?.let { return redirect(r.ex, "$back?err=${q(it)}") }
                     val result = runCatching {
                         runBlocking {
                             if (provider.loginForm.needsUrl && provider.offersSecondAddress)
@@ -654,8 +786,47 @@ $removals"""
                     ?: return redirect(r.ex, "$back?err=${q("This service can't sign in from the server.")}")
                 redirect(r.ex, url)
             }
+            // osu! and Beat Saber as targets: the folder of the server their files go to.
+            "games-folder" -> {
+                if (provider.category != com.xlollx.songport.providers.ServiceCatalog.Category.GAMES) return redirect(r.ex, back)
+                val folder = r.form["folder"].orEmpty().trim()
+                if (folder.isNotEmpty()) wantedFolderProblem(folder)?.let { return redirect(r.ex, "$back?err=${q(it)}") }
+                if (!env.may(Permissions.FOLDERS)) return send(r.ex, 403, page("Not allowed", NOT_ALLOWED))
+                store.updateSettings { it.copy(gamesFolder = folder) }
+                redirect(r.ex, "$back?ok=${q(if (folder.isEmpty()) "Saved: no folder." else "Saved: the playlists are written to $folder.")}")
+            }
+            // Clone Hero / YARG: the folder of the server the songs are read from.
+            "clonehero-folder" -> {
+                if (provider !is com.xlollx.songport.providers.CloneHeroProvider) return redirect(r.ex, back)
+                if (!env.may(Permissions.FOLDERS)) return send(r.ex, 403, page("Not allowed", NOT_ALLOWED))
+                val folder = r.form["folder"].orEmpty().trim()
+                if (folder.isNotEmpty() && !java.io.File(folder).isDirectory) return redirect(r.ex, "$back?err=${q("$folder is not a folder here: create it (or mount it, with Docker) first.")}")
+                // As the other folders: never into the others' part of a shared server.
+                if (folder.isNotEmpty()) backupFolderProblem(folder)?.let { return redirect(r.ex, "$back?err=${q(it)}") }
+                store.updateSettings { it.copy(cloneHeroFolder = folder) }
+                redirect(r.ex, "$back?ok=${q(if (folder.isEmpty()) "Saved: no folder." else "Saved: the songs are read from $folder.")}")
+            }
+            // Radio for Euro Truck Simulator 2 / American Truck Simulator: live_streams.sii into the games folder.
+            "truck-radio" -> {
+                if (provider !is com.xlollx.songport.providers.RadioProvider) return redirect(r.ex, back)
+                if (!env.may(Permissions.FOLDERS)) return send(r.ex, 403, page("Not allowed", NOT_ALLOWED))
+                val sink = env.gamesSink() ?: return redirect(r.ex, "$back?err=${q(env.text("games_folder_missing"))}")
+                val name = com.xlollx.songport.sync.TruckRadio.write(sink, store.data.settings.radioStations.values)
+                redirect(r.ex, "$back?${if (name == null) "err=${q(env.text("truck_radio_none"))}" else "ok=${q(env.text("truck_radio_done", name))}"}")
+            }
             "disconnect" -> { provider.disconnect(env); redirect(r.ex, "$back?ok=${q("Disconnected.")}") }
             // Every saved match to this service (#95: its library imported anew, the ids changed).
+            // Spotify's own charts in the Charts source: turned on after the site's terms are shown, off, and the country.
+            "spotify-charts" -> {
+                if (provider !== com.xlollx.songport.providers.ChartsProvider) return redirect(r.ex, back)
+                val sc = com.xlollx.songport.providers.SpotifyCharts
+                when (r.form["do"]) {
+                    "on" -> if (r.form["agree"] == "on") sc.acceptTerms(env) else return redirect(r.ex, "$back?err=${q(env.text("charts_spotify_needs_terms"))}")
+                    "off" -> sc.setEnabled(env, false)
+                    "country" -> r.form["country"]?.takeIf { it == sc.GLOBAL || it.matches(Regex("[A-Z]{2}")) }?.let { sc.setCountry(env, it) }
+                }
+                redirect(r.ex, back)
+            }
             "forget-matches" -> {
                 val n = com.xlollx.songport.sync.SavedMatches.forgetAllTo(store, com.xlollx.songport.data.FileStore.family(provider.id))
                 env.log("matches", "every saved match to ${provider.id} forgotten ($n)")
@@ -680,6 +851,13 @@ $removals"""
                 c.setAwayAddress(env, r.form["url2"])
                 redirect(r.ex, "$back?ok=${q("Saved.")}")
             }
+            // A personal server's two addresses tried one after the other: what each did.
+            "tryaddresses" -> {
+                val c = provider as? CredentialsProvider
+                if (c == null || !c.offersSecondAddress || !c.isConnected(env)) return redirect(r.ex, "$back?err=${q("Only a connected personal server has a second address.")}")
+                val lines = c.tryAddresses(env).map { com.xlollx.songport.net.ServerAddresses.line(it) { n, a -> env.text(n, *a) } }
+                redirect(r.ex, "$back?${if (lines.isEmpty()) "err" else "ok"}=${q(if (lines.isEmpty()) "No second address." else lines.joinToString(" · "))}")
+            }
             // YouTube Music: the channel the account acts as (its own, or one of its brand accounts).
             "channel" -> {
                 val ytm = provider as? YtmServerProvider ?: return send(r.ex, 404, errorPage(404))
@@ -702,6 +880,7 @@ $removals"""
             // YouTube (Google API): the note on an empty channel, kept as it is.
             "youtube-empty-keep" -> { youtubeEmpty[provider.id + "\n" + provider.accountName(env).orEmpty()] = false; redirect(r.ex, back) }
             "quickconnect" -> quickConnectStart(r, provider)
+            "plexsignin" -> plexSignInStart(r, provider)
             "rename" -> {
                 Accounts.rename(store, provider, r.form["name"].orEmpty())
                 redirect(r.ex, "$back?ok=${q("Saved.")}")
@@ -745,7 +924,7 @@ $removals"""
 
     /** The web connectors are not an official API: said next to their name wherever they are listed. */
     private fun unofficialBadges(p: MusicProvider): String = when {
-        p is CookieConnector -> """ <span class="badge">unofficial</span>""" + if (p.alpha) """ <span class="alpha">alpha</span>""" else ""
+        p is CookieConnector -> """ <span class="badge">unofficial</span>""" + if (p.alpha) """ <span class="alpha">experimental</span>""" else ""
         p.linkOnly && p !is com.xlollx.songport.providers.PlaylistUrlProvider -> """ <span class="badge">unofficial</span>"""
         else -> ""
     }
@@ -765,18 +944,66 @@ $removals"""
                 confirm = "Forget the $n saved matches to ${p.displayName}? The next syncs search those songs again. Songs ignored there stay ignored.") + "</p></div>"
     }
 
+    /**
+     * Spotify's own charts (charts.spotify.com) on the Charts page, where this server has the Spotify (web)
+     * session for them: what it is, the site's terms said before anything is accepted in the person's name, the
+     * country of the charts. Nothing where the server cannot (official routes only).
+     */
+    private fun spotifyChartsCard(p: MusicProvider): String {
+        val sc = com.xlollx.songport.providers.SpotifyCharts
+        val reader = sc.reader ?: return ""
+        val sb = StringBuilder("""<div class="card"><h3>${h(env.text("charts_spotify_title"))}</h3><p class="muted">${h(env.text("charts_spotify_hint"))}</p>""")
+        val action = "/connectors/${q(p.id)}/spotify-charts"
+        when {
+            !reader.available(env) -> sb.append("""<p class="muted">${h(env.text("charts_spotify_no_account"))}</p>""")
+            sc.enabled(env) -> {
+                val countries = runCatching { runBlocking { sc.countries(env) } }.getOrDefault(emptyList())
+                val current = runBlocking { sc.chosenCountry(env, com.xlollx.songport.providers.ChartsProvider.country()) }
+                if (countries.isNotEmpty()) {
+                    val opts = (listOf(sc.GLOBAL to env.text("charts_spotify_global")) + countries.filter { it.first != sc.GLOBAL })
+                        .joinToString("") { (code, name) -> """<option value="${h(code)}"${if (code == current) " selected" else ""}>${h(name)}</option>""" }
+                    sb.append("""<form method="post" action="$action"><input type="hidden" name="do" value="country"><label>${h(env.text("charts_spotify_country"))}</label><select name="country">$opts</select> <button class="secondary">${h(env.text("save"))}</button></form>""")
+                }
+                sb.append("<p>" + Html.postButton(action, env.text("charts_spotify_off"), "secondary", mapOf("do" to "off")) + "</p>")
+            }
+            else -> sb.append(
+                """<form method="post" action="$action"><input type="hidden" name="do" value="on"><p><b>${h(env.text("charts_spotify_terms_title"))}</b></p><p class="muted">${h(env.text("charts_spotify_terms_body"))}</p>""" +
+                    """<p><label><input type="checkbox" name="agree" value="on"> ${h(env.text("charts_spotify_terms_accept"))}</label></p><p><button>${h(env.text("charts_spotify_switch"))}</button></p></form>""",
+            )
+        }
+        return sb.append("</div>").toString()
+    }
+
+    /** Where the playlists made for this game go: a folder of the server (with Docker, a mounted volume). */
+    private fun gamesFolderCard(p: MusicProvider): String =
+        """<form method="post" action="/connectors/${q(p.id)}/games-folder" class="card"><h3>Playlists made here</h3>""" +
+            """<p class="muted">${h(env.text("games_folder_desc"))} ${if (edition == Html.Edition.DESKTOP) "" else "With Docker, mount a volume for it and write its path here. "}Leave it empty to stop.</p>""" +
+            """<label>Folder</label><input type="text" name="folder" value="${h(env.store.data.settings.gamesFolder)}" placeholder="/lists"><p><button>Save</button></p></form>"""
+
+    /** Where the Clone Hero / YARG songs are read from: a folder of the server (with Docker, a mounted volume). */
+    private fun cloneHeroFolderCard(p: MusicProvider): String =
+        """<form method="post" action="/connectors/${q(p.id)}/clonehero-folder" class="card"><h3>${h(env.text("clonehero_folder_title"))}</h3>""" +
+            """<p class="muted">${h(env.text("clonehero_folder_desc"))} ${if (edition == Html.Edition.DESKTOP) "" else "With Docker, mount a volume for it and write its path here. "}Leave it empty to stop.</p>""" +
+            """<label>Folder</label><input type="text" name="folder" value="${h(env.store.data.settings.cloneHeroFolder)}" placeholder="/songs"><p><button>Save</button></p></form>"""
+
     private fun connectorPage(r: Req, p: MusicProvider) {
         val body = StringBuilder(notice(r))
         if (p is CookieConnector) body.append(if (p is YtmServerProvider) ytmNote() else webPlayerNote(p))
         // The app's note for File points to its own screens ("Save as file", Tools): here the list below says it.
         else if (p !is LocalFilesProvider) {
             body.append("""<div class="card"><p>${h(env.text(p.noteName))}</p>""")
-            if (p.beta) body.append("""<p><span class="badge">beta</span></p>""")
+            if (p.experimental) body.append("""<p><span class="badge">experimental</span></p><p class="muted">${h(env.text("experimental_note"))}</p>""")
+            else if (p.beta) body.append("""<p><span class="badge">preview</span></p>""")
             body.append("</div>")
+            if (p is com.xlollx.songport.providers.CloneHeroProvider) { if (env.may(Permissions.FOLDERS)) body.append(cloneHeroFolderCard(p)) }
+            else if ((p.category == com.xlollx.songport.providers.ServiceCatalog.Category.GAMES || p is com.xlollx.songport.providers.RadioProvider) && env.may(Permissions.FOLDERS)) body.append(gamesFolderCard(p))
+            if (p is com.xlollx.songport.providers.RadioProvider && env.may(Permissions.FOLDERS)) body.append(
+                """<form method="post" action="/connectors/${q(p.id)}/truck-radio" class="card"><h3>${h(env.text("truck_radio_title"))}</h3><p class="muted">${h(env.text("truck_radio_desc"))}</p><p><button>${h(env.text("truck_radio_button"))}</button></p></form>""")
         }
         when {
             p is LocalFilesProvider -> body.append(fileList(r.query["sample"].orEmpty(), all = r.query["all"] == "1"))
             p is com.xlollx.songport.providers.RadioProvider -> body.append(radioConnectorCard(p))
+            p === com.xlollx.songport.providers.ChartsProvider -> body.append(spotifyChartsCard(p))
             p === com.xlollx.songport.providers.ShazamProvider -> body.append("""<div class="card"><p>$SHAZAM_ICON ${com.xlollx.songport.sync.RadioConnectors.syncsOf(env.store.data.jobs, p.id).size} sync(s) from Shazam.</p><p><a class="button" href="/syncs/shazam">$SHAZAM_ICON New sync from Shazam</a></p></div>""")
             !p.requiresAuth -> Unit
             p.isConnected(env) -> {
@@ -792,6 +1019,8 @@ $removals"""
             p is CookieConnector -> body.append(cookieForm(p))
             p is CredentialsProvider -> {
                 val f = p.loginForm
+                // Plex: "Sign in with Plex" first, the pasted token (and the address) below, for those who prefer it.
+                if (p is PlexProvider) body.append(plexSignInCard(p)).append("""<details class="card"><summary>${h(env.text("plex_token_instead"))}</summary>""")
                 body.append("""<form method="post" action="/connectors/${q(p.id)}/connect" class="card">""")
                 body.append("""<p class="muted">${h(env.text(f.hintName))}</p>""")
                 if (f.needsUrl) body.append("""<label>${h(env.text("login_url"))}</label><input type="url" name="url" required>""")
@@ -801,6 +1030,7 @@ $removals"""
                     """<label>${h(env.text(f.secretLabelName))}</label><input type="password" name="secret" autocomplete="new-password"${if (f.secretOptional) "" else " required"}>""",
                 )
                 body.append("""<p><button>${h(env.text("login_submit"))}</button></p></form>""")
+                if (p is PlexProvider) body.append("</details>")
                 // Jellyfin without a password (single sign-on): a code approved from a device already signed in.
                 if (p is JellyfinProvider && p.supportsQuickConnect) body.append(quickConnectForm(p))
                 // OpenSubsonic: an API key in place of the user and password.
@@ -813,9 +1043,9 @@ $removals"""
         if (p is DeezerWebServerProvider && p.isConnected(env)) body.append(deezerProfileCard(p))
         if (p is YouTubeProvider && p.isConnected(env)) body.append(youtubeEmptyNote(p))
         // Last.fm read with the user name only: the password, once, makes Loved tracks a target (#51).
-        if (p is LastFmProvider && p.isConnected(env) && !p.canLove(env)) body.append(
+        if (p is com.xlollx.songport.providers.AudioscrobblerProvider && p.isConnected(env) && !p.canLove(env)) body.append(
             """<form method="post" action="/connectors/${q(p.id)}/connect" class="card"><h3>${h(env.text("lastfm_love_title"))}</h3>
-<p class="muted">${h(env.text("lastfm_needs_password"))} ${h(env.text("lastfm_password_note"))}</p>
+<p class="muted">${h(env.text(if (p is com.xlollx.songport.providers.LibreFmProvider) "librefm_needs_password" else "lastfm_needs_password"))} ${h(env.text(if (p is com.xlollx.songport.providers.LibreFmProvider) "librefm_password_note" else "lastfm_password_note"))}</p>
 <input type="hidden" name="user" value="${h(p.accountName(env).orEmpty())}">
 <label>${h(env.text("login_password"))}</label><input type="password" name="secret" autocomplete="current-password" required>
 <p><button class="secondary">${h(env.text("login_submit"))}</button></p></form>""",
@@ -914,7 +1144,7 @@ $removals"""
 <div class="row">${Html.postButton("/connectors/${q(p.id)}/youtube-empty-keep", "Keep it", "secondary")} ${Html.postButton("/connectors/${q(p.id)}/connect", "Sign in again")}</div></div>"""
     }
 
-    private fun ytmNote(): String = """<div class="card"><p><span class="badge">unofficial</span> <span class="alpha">alpha</span></p>
+    private fun ytmNote(): String = """<div class="card"><p><span class="badge">unofficial</span> <span class="alpha">experimental</span></p>
 <p>YouTube Music through the music.youtube.com web player, signed in with the cookies of a browser where you are signed in. Not an official API: Google can change it, or block it, at any time.</p>
 <p class="muted">Without the app's hidden browser every call is plain HTTP, which Google's abuse detection stops sooner, above all from a datacenter address: a server at home works best. When Google blocks this network, open music.youtube.com in a browser on the same network as this server, pass Google's check, then paste fresh cookies here. Signing out in that browser ends these cookies too. <a href="https://trackhop.org/guide/docker#youtube-music-unofficial">How to copy them</a></p></div>"""
 
@@ -923,8 +1153,10 @@ $removals"""
      * from the developer tools' cookie list (or the Cookie header of a request) rather than from a script.
      */
     private fun webPlayerNote(p: CookieConnector): String {
+        // Only the connectors still in alpha or beta say so; the stable ones are just "unofficial".
+        val stage = if (p.alpha || p.beta) """ <span class="alpha">experimental</span>""" else ""
         p.pasteHelp?.let { help ->
-            return """<div class="card"><p><span class="badge">unofficial</span> <span class="alpha">alpha</span></p>
+            return """<div class="card"><p><span class="badge">unofficial</span>$stage</p>
 <p>${h(p.familyName)} through its own web player: no public API, no developer key. A free account syncs its presets, shown as the liked songs (add only); playlists of your own need its paid plan and are not handled yet. Not an official API: against ${h(p.familyName)}'s terms, it can stop working whenever the player changes.</p>
 $help</div>"""
         }
@@ -940,7 +1172,7 @@ $help</div>"""
                 "<code>arl</code>",
             )
         }
-        return """<div class="card"><p><span class="badge">unofficial</span> <span class="alpha">alpha</span></p>
+        return """<div class="card"><p><span class="badge">unofficial</span>$stage</p>
 <p>${h(about)} Signed in with the cookies of a browser where you are signed in. Not an official API: against $service's terms, it can stop working whenever the player changes.</p>
 <p class="muted">In a desktop browser signed in to ${h(p.cookieSite)}, open the developer tools (F12), then <b>Application</b> (<b>Storage</b> in Firefox) › <b>Cookies</b> › <code>https://${h(p.cookieSite)}</code>, and copy $cookie as <code>name=value; name=value</code>. The <code>cookie:</code> header of any request to the site, a cookies.txt or a cookie-editor JSON export work too. They are as good as your password; signing out in that browser ends them: paste fresh ones then. <a href="https://trackhop.org/guide/docker#spotify-and-deezer-without-a-key-unofficial">How to copy them</a></p></div>"""
     }
@@ -1008,16 +1240,24 @@ $help</div>"""
         clientId?.trim()?.let { Regex("""^(\d{6,})-""").find(it)?.groupValues?.get(1) }?.let { "&project=$it" } ?: ""
 
     private fun callback(r: Req) {
-        // Deezer puts the token in the fragment, which never reaches a server: the page moves it into the query.
-        if (r.query.isEmpty()) {
+        // Deezer puts the token in the fragment, which never reaches a server: the page posts it back
+        // (a form of this page, so never in an address a proxy's log keeps, and never from another site).
+        val params = if (r.method == "POST") r.form else r.query
+        if (params.isEmpty()) {
             return send(
                 r.ex, 200,
                 page("Signing in…", """<p class="muted">One moment…</p><script>
-if (location.hash.length > 1) location.replace('/callback?' + location.hash.substring(1)); else location.replace('/connectors?err=' + encodeURIComponent('Nothing came back from the service.'));
+if (location.hash.length > 1) {
+  var f = document.createElement('form'); f.method = 'post'; f.action = location.pathname;
+  new URLSearchParams(location.hash.substring(1)).forEach(function (v, k) { var i = document.createElement('input'); i.type = 'hidden'; i.name = k; i.value = v; f.appendChild(i); });
+  history.replaceState(null, '', location.pathname); document.body.appendChild(f); f.submit();
+} else location.replace('/connectors?err=' + encodeURIComponent('Nothing came back from the service.'));
 </script>"""),
             )
         }
-        val result = runCatching { runBlocking { auth.complete(r.query) } }
+        // A token in the address: any page could have sent the browser there. Only the posted form is taken.
+        if (r.method != "POST" && "access_token" in params) return redirect(r.ex, "/connectors?err=${q(env.text("auth_state_mismatch"))}")
+        val result = runCatching { runBlocking { auth.complete(params) } }
         result.onSuccess { p ->
             env.log("auth", "${p.id} connected")
             redirect(r.ex, "/connectors/${q(p.id)}?ok=${q("Connected.")}")
@@ -1049,19 +1289,25 @@ if (location.hash.length > 1) location.replace('/callback?' + location.hash.subs
                 val back = "/syncs/${q(job.id)}"
                 if (rest.getOrNull(1) == "review") return review(r, job, rest.drop(2))
                 if (rest.getOrNull(1) == "removals") return heldRemovals(r, job)
+                if (rest.getOrNull(1) == "matches" && rest.size == 2 && r.method != "POST") return matchViewPage(r, job)
                 // A sync of a multi sync is shown, run and changed with its group.
                 if (r.method != "POST") com.xlollx.songport.shared.SharedGroups.sharedSide(job)?.let { multiGroup(it) }?.let { return redirect(r.ex, "/multi/${q(it.id)}") }
                 if (r.method != "POST") return syncPage(r, job)
                 when (rest.getOrNull(1)) {
                     "run" -> { runner.start(job); redirect(r.ex, back) }
+                    // "Search again the N not found" (#103): the last run's misses are forgotten, then it runs.
+                    "retry-not-found" -> { if (!runner.isRunning(job.id)) { env.store.forgetLastMisses(job); runner.start(job) }; redirect(r.ex, back) }
                     "preview" -> startPreview(r, job)
                     // After a run stopped by the target's size check: the user says the smaller target is real.
-                    "run-anyway" -> { env.store.confirmTargetShrink(job.id); runner.start(job); redirect(r.ex, back) }
+                    // Or by a big change whose copy of the destination could not be made: the user goes ahead without it.
+                    "run-anyway" -> { Api.confirmAnyway(env, job); runner.start(job); redirect(r.ex, back) }
                     "stop" -> { SyncState.stop(job.id); redirect(r.ex, back) }
                     "pause" -> { SyncState.pause(job.id); redirect(r.ex, back) }
                     "resume" -> { SyncState.resume(job.id); redirect(r.ex, back) }
                     "toggle" -> { enablePair(job, !job.enabled); redirect(r.ex, back) }
                     "schedule" -> {
+                        if (job.radio == null && writesToSynology(Providers.byId(job.target.provider)) && r.form["synologyAck"] != "on")
+                            return redirect(r.ex, "$back?err=${q(env.text("synology_write_warning_body") + " " + env.text("synology_write_understand") + "?")}")
                         val s = runCatching { Schedule.valueOf(r.form["schedule"].orEmpty()) }.getOrDefault(job.schedule)
                         val name = r.form["name"]?.trim()?.takeIf { it.isNotEmpty() } ?: job.name
                         // What the swatches hold: a ready colour, a saved label ("label:<id>"), a colour of one's own, or none.
@@ -1077,7 +1323,7 @@ if (location.hash.length > 1) location.replace('/callback?' + location.hash.subs
                         val tags = if (grouped) Labels.cleanTags(r.form["tags"].orEmpty().split(',').mapNotNull { Labels.parseTag(it) }.associate { it.first to it.second.orEmpty() }) else job.tags
                         val timed = withSavedSchedule(withTiming(job.copy(name = name, schedule = s, favorite = if (grouped) r.form["favorite"] != null else job.favorite, tags = tags), r), r.form)
                         // A radio sync's form has no choice about changes: its source only grows.
-                        val changed = if (job.radio != null) timed else withMatching(withRatings(withChanges(timed, r), r), r.form)
+                        val changed = if (job.radio != null) timed else withMatching(withCover(withRatings(withChanges(timed, r), r), r), r.form)
                         // Two-way and its removals, where the form offers them (see pairFields).
                         val paired = job.linkedJobId?.let { env.store.job(it) } != null
                         val offered = r.form["pair"] == "1"
@@ -1135,6 +1381,7 @@ if (location.hash.length > 1) location.replace('/callback?' + location.hash.subs
         com.xlollx.songport.sync.QqMusicPublic.SERVICE -> "https://y.qq.com/n/ryqq/playlist/…"
         com.xlollx.songport.sync.JioSaavnPublic.SERVICE -> "https://www.jiosaavn.com/featured/…"
         com.xlollx.songport.sync.GaanaPublic.SERVICE -> "https://gaana.com/playlist/…"
+        com.xlollx.songport.sync.TunefindPublic.SERVICE -> "https://www.tunefind.com/show/…"
         com.xlollx.songport.providers.PlaylistUrlProvider.SERVICE -> "https://example.org/my-playlist.xspf"
         else -> "https://soundcloud.com/user/sets/…"
     }
@@ -1148,6 +1395,14 @@ if (location.hash.length > 1) location.replace('/callback?' + location.hash.subs
         return (PlaylistLinks.parse(landing.url) ?: PlaylistLinks.parseAll(landing.page).firstOrNull())
             ?.takeIf { it.providerId == src.serviceId }?.playlistId
     }
+
+    /** Synology Audio Station as a sync's destination: writing to it is experimental, so the form asks for an "I understand". */
+    internal fun writesToSynology(dst: MusicProvider?): Boolean = dst?.serviceId == com.xlollx.songport.providers.SynologyProvider.SERVICE
+
+    /** The warning and the required tick of a sync's form with Synology as the destination; nothing for another one. */
+    internal fun synologyField(dst: MusicProvider?, acked: Boolean = false, optional: Boolean = false): String = if (!writesToSynology(dst)) "" else """
+<div class="card err"><p><b>${h(env.text("synology_write_warning_title"))}</b></p><p>${h(env.text("synology_write_warning_body"))}</p>
+<label class="check"><input type="checkbox" name="synologyAck"${if (optional) "" else " required"}${if (acked) " checked" else ""}> ${h(env.text("synology_write_understand"))}</label></div>"""
 
     private fun newSync(r: Req) {
         val connected = Providers.connectors().filter(::usable).filter { !com.xlollx.songport.sync.RadioConnectors.isRadio(it.id) || env.may(Permissions.RADIO) }
@@ -1193,10 +1448,10 @@ ${if (srcPlaylist.isNotEmpty()) """<input type="hidden" name="srcPlaylist" value
 <input type="hidden" name="src" value="${h(src.id)}"><input type="hidden" name="dst" value="${h(dst.id)}">
 ${if (src.linkOnly) """<label>Public link on ${h(src.label(env))}</label><input type="url" name="srcLink" required placeholder="${linkHint(src)}">"""
             else """<label>From ${h(src.label(env))}</label><select name="srcPlaylist" required>${opts(srcLists.getOrDefault(emptyList()), srcPlaylist)}</select>"""}
-<label>To ${h(dst.label(env))}</label><select name="dstPlaylist">${if (dst.canCreatePlaylists) "<option value=\"\">A new playlist with the same name</option>" else ""}${opts(dstLists.getOrDefault(emptyList()))}</select>
+<label>To ${h(dst.label(env))}</label><select name="dstPlaylist">${if (dst.canCreatePlaylists) "<option value=\"\">A new playlist with the same name</option>" else ""}${opts(dstLists.getOrDefault(emptyList()))}</select>${synologyField(dst)}
 <label>Name of the sync (optional)</label><input type="text" name="name">
 ${timingFields(null)}
-${changesFields(null)}${ratingsField(null, src, dst)}${pairFields(null)}${matchingFields(null)}
+${changesFields(null)}${coverField(null, dst)}${ratingsField(null, src, dst)}${pairFields(null)}${matchingFields(null)}
 <p><button>Create</button> <a class="button secondary" href="/syncs/new">Back</a></p></form>""",
         )
         send(r.ex, 200, page("New sync", body.toString()))
@@ -1206,6 +1461,7 @@ ${changesFields(null)}${ratingsField(null, src, dst)}${pairFields(null)}${matchi
         val src = Providers.byId(r.form["src"].orEmpty()) ?: return redirect(r.ex, "/syncs/new?err=${q("Pick a source.")}")
         val dst = Providers.byId(r.form["dst"].orEmpty()) ?: return redirect(r.ex, "/syncs/new?err=${q("Pick a destination.")}")
         val back = "/syncs/new?src=${q(src.id)}&dst=${q(dst.id)}"
+        if (writesToSynology(dst) && r.form["synologyAck"] != "on") return redirect(r.ex, "$back&err=${q(env.text("synology_write_warning_body") + " " + env.text("synology_write_understand") + "?")}")
         // A link-only source (SoundCloud, NetEase, QQ Music): the pasted link, short links followed,
         // is the playlist, and reading its name now says at once whether it is public.
         val linked = if (src.linkOnly) {
@@ -1235,7 +1491,7 @@ ${changesFields(null)}${ratingsField(null, src, dst)}${pairFields(null)}${matchi
             source = PlaylistRef(src.id, srcId, srcName),
             target = PlaylistRef(dst.id, dstId, dstName),
             schedule = runCatching { Schedule.valueOf(r.form["schedule"].orEmpty()) }.getOrDefault(Schedule.MANUAL),
-        ).let { withMatching(withRatings(withChanges(withTiming(it, r), r), r), r.form) }
+        ).let { withAutoFollows(withMatching(withCover(withRatings(withChanges(withTiming(it, r), r), r), r), r.form), r.form) }
             .let { j -> runCatching { pairing(j, r.form["twoWay"] == "on", r.form["twoWay"] == "on" && r.form["twoWayRemovals"] == "on") }.getOrElse { return redirect(r.ex, "$back&err=${q(it.message ?: "Error")}") } }
         val warning = conflictWarning(job)
         env.store.upsertJob(job)
@@ -1262,6 +1518,7 @@ ${changesFields(null)}${ratingsField(null, src, dst)}${pairFields(null)}${matchi
         }
         // What a run would do now, changing nothing (the app's Preview).
         if (job.radio == null && !running) body.append(Html.postButton("/syncs/$id/preview", "Preview", "secondary"))
+        if (job.radio == null) body.append("""<a class="button secondary" href="/syncs/$id/matches">See matches</a>""")
         body.append(Html.postButton("/syncs/$id/toggle", if (job.enabled) "Turn off" else "Turn on", "secondary"))
         body.append(Html.postButton("/syncs/$id/delete", "Delete", "danger", confirm = if (halves(job).size > 1) "Delete this two-way sync and its other half? The playlists stay as they are." else "Delete this sync? The playlists stay as they are."))
         body.append("</div>")
@@ -1275,7 +1532,7 @@ ${changesFields(null)}${ratingsField(null, src, dst)}${pairFields(null)}${matchi
         val schedules = Schedule.values().joinToString("") { """<option value="${it.name}"${if (it == job.schedule) " selected" else ""}>${h(scheduleName(it))}</option>""" }
         body.append(
             """<form method="post" action="/syncs/$id/schedule" class="card"><label>Name</label><input type="text" name="name" value="${h(job.name)}">${if (job.radio != null) """<input type="hidden" name="schedule" value="MANUAL">""" else """${savedScheduleField(job)}${timingFields(job)}
-${changesFields(job)}${ratingsField(job, Providers.byId(job.source.provider), Providers.byId(job.target.provider))}${pairFields(job)}${matchingFields(job)}"""}
+${synologyField(Providers.byId(job.target.provider))}${changesFields(job)}${coverField(job, Providers.byId(job.target.provider))}${ratingsField(job, Providers.byId(job.source.provider), Providers.byId(job.target.provider))}${pairFields(job)}${matchingFields(job)}"""}
 <label>Colour</label><div class="swatches"><label title="None"><input type="radio" name="color" value=""${if (job.color == null) " checked" else ""} aria-label="None"><span class="dot none"></span></label>${Html.JOB_COLORS.entries.joinToString("") { (k, v) -> val n = h(labels.firstOrNull { it.id == k }?.name?.takeIf { it.isNotEmpty() } ?: k); """<label title="$n"><input type="radio" name="color" value="$k"${if (job.label == k) " checked" else ""} aria-label="$n"><span class="dot" style="background:${v.first}"></span></label>""" }}${labels.filter { !Labels.isBase(it.id) }.joinToString("") { l -> """<label title="${h(l.name)}"><input type="radio" name="color" value="label:${h(l.id)}"${if (job.label == l.id) " checked" else ""} aria-label="${h(l.name)}"><span class="dot" style="background:${h(l.color)}"></span></label>""" }}<label title="Your own colour"><input type="radio" name="color" value="custom"${if (job.label == null && Html.customColor(job.color) != null) " checked" else ""} aria-label="Your own colour"><input type="color" name="customColor" value="${h((Html.customColor(job.color) ?: "#0B84E8").lowercase())}" aria-label="Pick your own colour" onchange="this.previousElementSibling.checked=true"></label></div>
 <input type="hidden" name="groups" value="1">
 <label for="labelName">Label name</label><input type="text" id="labelName" name="labelName" maxlength="${Labels.MAX_NAME}" value="${h(Labels.name(job, labels))}"><p class="muted">Optional. Every sync with this colour shares the name: you can then search and filter by it. Your own colour with a name is kept among the ready colours.</p>
@@ -1295,10 +1552,12 @@ ${changesFields(job)}${ratingsField(job, Providers.byId(job.source.provider), Pr
                     rep.reviewTracks.size.takeIf { it > 0 }?.let { "$it to check" },
                     rep.removedTracks.size.takeIf { it > 0 }?.let { "$it removed" },
                 ).joinToString(", ")
-                body.append("""<p><a class="button" href="/syncs/${q(job.id)}/review/${q(rep.id)}">Review ($what)</a></p>""")
+                body.append("""<div class="actions"><a class="button" href="/syncs/${q(job.id)}/review/${q(rep.id)}">Review ($what)</a>${retryNotFoundButton(job, rep, running)}</div>""")
             }
             if (rep.unmatched.isNotEmpty()) {
-                body.append("""<details><summary>${rep.unmatched.size} not found</summary><ul>""")
+                body.append("""<details><summary>${rep.unmatched.size} not found</summary>""")
+                if (com.xlollx.songport.sync.Wanted.isServer(job.target.provider)) body.append("""<p><a href="/tools/wanted?sync=${q(job.id)}">Open them in Missing on my server</a></p>""")
+                body.append("<ul>")
                 rep.unmatchedTracks.forEach { t -> body.append("<li>${h(t.artistLine)} — ${h(t.title)}</li>") }
                 // After the tracks not found, the ones the destination refused (with its error).
                 rep.unmatched.drop(rep.unmatchedTracks.size).forEach { body.append("<li>${h(it)}</li>") }

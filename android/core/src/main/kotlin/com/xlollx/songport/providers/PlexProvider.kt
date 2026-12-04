@@ -5,6 +5,7 @@ import com.xlollx.songport.data.Tokens
 import com.xlollx.songport.model.Playlist
 import com.xlollx.songport.model.ProviderException
 import com.xlollx.songport.model.Track
+import com.xlollx.songport.net.CoverAuth
 import com.xlollx.songport.net.Http
 import com.xlollx.songport.net.arr
 import com.xlollx.songport.net.bool
@@ -35,6 +36,7 @@ class PlexProvider(override val slot: String = "") : CredentialsProvider(), Play
     override val beta = false
     override val matchesByMbid = true
     override val searchesTitleOnly: Boolean get() = true
+    override val matchesByPath = true
     override val loginForm = LoginForm(needsUrl = true, needsUser = false, needsSecret = true, secretLabelName = "login_token", hintName = "login_hint_plex")
 
     /**
@@ -53,11 +55,27 @@ class PlexProvider(override val slot: String = "") : CredentialsProvider(), Play
         save(ctx, t.copy(extra = mapOf("url" to base, "machine" to id), userName = base.removePrefix("https://").removePrefix("http://")))
     }
 
+    /**
+     * Signs in to a server of the account that "Sign in with Plex" listed ([PlexSignIn]): its local and remote
+     * connections are the home and away addresses, and the token is the server's own (a shared server has one) or the account's.
+     */
+    suspend fun loginWithServer(ctx: Env, server: PlexSignIn.Server, accountToken: String) {
+        val (home, away) = PlexSignIn.addressesOf(server) ?: throw ProviderException("$displayName: no address for ${server.name}")
+        loginWithAddresses(ctx, home, away, "", server.token ?: accountToken)
+    }
+
     private suspend fun api(ctx: Env, method: String, path: String, t: Tokens = creds(ctx)): JsonElement {
-        val resp = Http.send(method, "${t.extra["url"]}$path", mapOf("X-Plex-Token" to t.accessToken, "Accept" to "application/json"))
+        // Only reads are tried again after a 502/503/504: adding to a playlist (PUT .../items) appends,
+        // and a write the server applied before the error would land twice.
+        val resp = Http.send(method, "${t.extra["url"]}$path", mapOf("X-Plex-Token" to t.accessToken, "Accept" to "application/json"), retryServerErrors = method == "GET")
+        // The account's own token refused: a session gone. A token being signed in with: only a wrong one.
+        if (resp.code == 401 && t.accessToken == ctx.tokens.get(id)?.accessToken) throw sessionRefused(displayName)
         if (!resp.ok) throw ProviderException("$displayName API ${resp.code}: ${resp.body.take(200)}")
         return parseJson(resp.body)
     }
+
+    /** Its session renewed the way "Reconnect" and the keep-alive ask: one signed-in call, a 401 being a session gone. */
+    override suspend fun keepAlive(ctx: Env): KeepAlive = KeepAlive.probe(ctx, this) { playlists(ctx) }
 
     private fun toTrack(m: JsonElement?): Track? {
         val id = m["ratingKey"].str ?: return null
@@ -70,13 +88,30 @@ class PlexProvider(override val slot: String = "") : CredentialsProvider(), Play
             itemId = m["playlistItemID"].str ?: m["playlistItemID"].long?.toString(),
             // The ids Plex matched the track to, when asked for (includeGuids): "mbid://<id>" is MusicBrainz's.
             mbids = m["Guid"].arr.mapNotNull { g -> g["id"].str?.takeIf { it.startsWith("mbid://") }?.let { MusicBrainz.mbid(it.removePrefix("mbid://")) } },
+            // The file (Media.Part.file), which Plex lists with a track: the same file as a library's song is that song (#103).
+            path = fileOf(m),
         )
     }
 
-    override suspend fun playlists(ctx: Env): List<Playlist> =
-        api(ctx, "GET", "/playlists?playlistType=audio")["MediaContainer"]["Metadata"].arr.mapNotNull { p ->
-            Playlist(p["ratingKey"].str ?: return@mapNotNull null, p["title"].str ?: "", p["leafCount"].int ?: -1)
+    override suspend fun playlists(ctx: Env): List<Playlist> {
+        val listed = api(ctx, "GET", "/playlists?playlistType=audio")["MediaContainer"]["Metadata"].arr
+        val base = coverBase(ctx)
+        return listed.mapNotNull { p ->
+            Playlist(p["ratingKey"].str ?: return@mapNotNull null, p["title"].str ?: "", p["leafCount"].int ?: -1, imageUrl = coverUrl(base, p))
         }
+    }
+
+    /** Where this server's pictures are read, with its token registered as the header every call sends ([CoverAuth]), never in the address. */
+    private fun coverBase(ctx: Env): String {
+        val t = creds(ctx)
+        val base = t.extra["url"] ?: ""
+        CoverAuth.register(base, CoverAuth.headers(mapOf("X-Plex-Token" to t.accessToken)))
+        return base
+    }
+
+    /** A playlist's picture: its own poster (`thumb`) where one was set, else the collage Plex makes of its albums (`composite`). */
+    internal fun coverUrl(base: String, p: JsonElement?): String? =
+        (p["thumb"].str ?: p["composite"].str)?.takeIf { it.startsWith("/") }?.let { "$base$it" }
 
     override suspend fun tracks(ctx: Env, playlistId: String): List<Track> {
         if (playlistId == MusicProvider.LIKED_ID) return fiveStars(ctx)
@@ -86,7 +121,7 @@ class PlexProvider(override val slot: String = "") : CredentialsProvider(), Play
     override suspend fun playlistInfo(ctx: Env, playlistId: String): Playlist {
         if (MusicProvider.isLibrary(playlistId)) return super.playlistInfo(ctx, playlistId)
         val m = api(ctx, "GET", "/playlists/${Http.enc(playlistId)}")["MediaContainer"]["Metadata"][0]
-        return Playlist(playlistId, m["title"].str ?: playlistId, m["leafCount"].int ?: -1, description = m["summary"].str.orEmpty())
+        return Playlist(playlistId, m["title"].str ?: playlistId, m["leafCount"].int ?: -1, description = m["summary"].str.orEmpty(), imageUrl = coverUrl(coverBase(ctx), m))
     }
 
     private suspend fun musicSections(ctx: Env, t: Tokens = creds(ctx)): List<String> =

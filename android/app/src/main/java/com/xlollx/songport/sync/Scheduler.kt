@@ -29,6 +29,11 @@ import java.util.concurrent.TimeUnit
 class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
         val jobId = inputData.getString(KEY_JOB) ?: return Result.failure()
+        // Trackhop's own update is being installed and will end this process: the sync runs after it.
+        if (com.xlollx.songport.update.UpdateState.installing) {
+            Diagnostics.log(applicationContext, "sync", "waiting: Trackhop's update is being installed")
+            return Result.retry()
+        }
         val scheduled = inputData.getBoolean(KEY_SCHEDULED, false)
         val quiet = inputData.getBoolean(KEY_QUIET, false)
         val ctx = applicationContext
@@ -62,8 +67,6 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         var batchStopped = true
         // A playlist of a collection (shared/Collections): the collection's list is read for news when due.
         if (scheduled) com.xlollx.songport.ui.CollectionUi.check(ctx, jobs)
-        // Rete ancora assente al risveglio: non e' un esito della sync, la si rimette in coda.
-        val retryLater = java.util.concurrent.atomic.AtomicBoolean(false)
         // Le sync manuali possono durare piu' dei 10 minuti concessi a un lavoro in background
         // (migliaia di brani verso YouTube): in primo piano, con una notifica di avanzamento.
         // Every worker shares one notification (see SyncNotice): its content is all the syncs running.
@@ -110,18 +113,32 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                     // riprova col suo backoff, quindi niente notifica d'errore per una giornata persa.
                     val networkGone = scheduled && !report.ok && (report.netError != null || isTransientNetwork(report.error))
                     if (networkGone) {
-                        retryLater.set(true)
-                        Diagnostics.log(ctx, "sync", "no network for ${job.name}: will retry")
+                        // Once: a one-time work that starts when the network is back (see OfflineQueue.resumeOnce).
+                        // If that already happened for this sync, the next scheduled run is the retry.
+                        val queued = OfflineQueue.resumeOnce(ctx, job.id)
+                        Diagnostics.log(ctx, "sync", "no network for ${job.name}: " + if (queued) "will resume when the connection is back" else "already resumed once, the next scheduled run tries again")
                     }
                     // Started by hand and stopped because the internet went away: it waits for the
                     // connection and starts again by itself, rather than ending as a failure to retry.
                     val requeued = !scheduled && report.offline && OfflineQueue.requeueAfterLoss(ctx, job.id)
-                    if (!report.offline) OfflineQueue.settled(ctx, job.id)
+                    if (!report.offline && report.netError == null) OfflineQueue.settled(ctx, job.id)
                     SupportPrompt.offer(store, report)
+                    // "Missing on my server" also saved to its folder, when one is chosen: never part of the sync's outcome.
+                    if (Wanted.isServer(job.target.provider)) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { WantedFolderExport.run(ctx) }
+                    // The same list to the Trackhop server, when "Send to my Trackhop server" is on: a failure is one log line.
+                    if (Wanted.isServer(job.target.provider)) try { WantedToServer.afterSync(ctx.env, store.data) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Diagnostics.log(ctx, "server", "missing list not sent: ${e.message}") }
+                    // The app's log to the Trackhop server after a failed sync, when "Send the log to my server" is on: a failure is one log line, never part of the sync.
+                    if (!report.ok) try {
+                        LogsToServer.afterFailedSync(ctx.env, store.data, Build.MODEL.orEmpty(), { Diagnostics.report(ctx, logLines = LogsToServer.LINES, sinceMs = System.currentTimeMillis() - LogsToServer.SPAN_MS) })
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Diagnostics.log(ctx, "server", "log not sent: ${e.message}") }
+                    // The run grew the Missing on my server list: one notice, like the server's wanted.added webhook.
+                    if (!quiet && WantedNotice.enabled(store.data.settings, scheduled)) WantedNotice.of(job, engine.wantedAdded)?.let { Notifications.wantedAdded(ctx, it) }
                     com.xlollx.songport.automation.Automation.announce(ctx, report)
                     val notable = report.added > 0 || report.removed > 0 || !report.ok
+                    // A scheduled run that went ahead without the copy of its destination (it could not be made) always says so.
+                    val noCopy = report.copyWarning != null
                     // A one-off transfer (a setlist to a playlist) always says how it went: its review opens from there.
-                    if (!networkGone && !requeued && !quiet && store.data.settings.notifyOnSync && (scheduled || !report.ok || job.oneOff) && (notable || job.oneOff)) {
+                    if (!networkGone && !requeued && !quiet && (store.data.settings.notifyOnSync || noCopy) && (scheduled || !report.ok || job.oneOff) && (notable || job.oneOff || noCopy)) {
                         Notifications.syncResult(ctx, report)
                     }
                     // The channels set up in Settings › Notification channels (Telegram, ntfy…): sent here, before the
@@ -137,14 +154,19 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             batchStopped = false
         } finally {
             // Also when the worker is stopped: the record ends with it (its next start makes a new one).
-            batchId?.let { id -> SyncState.batchEnd(id)?.let { Diagnostics.log(ctx, "sync", SyncLog.batchEnd(it, batchName, batchStopped)) } }
+            batchId?.let { id -> SyncState.batchEnd(id)?.let {
+                Diagnostics.log(ctx, "sync", SyncLog.batchEnd(it, batchName, batchStopped))
+                // A multi sync's run that went to its end: the totals to automation apps (never when the worker was stopped).
+                if (!batchStopped && batchGroup != null && batchName != null)
+                    com.xlollx.songport.automation.Automation.announceGroup(ctx, com.xlollx.songport.automation.Automation.groupResult(batchGroup, batchName, it))
+            } }
             if (foreground) SyncNotice.leave(ctx)
             // Also when the system stops the worker: the matches found so far are on the disk before the process can go.
             store.flush()
             store.writeError?.let { Diagnostics.log(ctx, "store", "the state could not be saved: $it") }
         }
         com.xlollx.songport.widget.Widgets.refresh(ctx)
-        return if (retryLater.get()) Result.retry() else Result.success()
+        return Result.success()
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo = SyncNotice.foregroundInfo(applicationContext)
@@ -408,7 +430,7 @@ object Scheduler {
         var failed = 0
         val now = after.jobs.associateBy { it.id }
         val gone = before.jobs.filter { it.id !in now }
-        for (j in gone) runCatching { WorkManager.getInstance(ctx).cancelUniqueWork(name(j.id)) }.onFailure { failed++ }
+        for (j in gone) runCatching { cancelQueued(ctx, j.id) }.onFailure { failed++ }
         val changed = com.xlollx.songport.sync.BulkEdit.rescheduled(before, after).mapNotNull { now[it] }
         for (j in changed) runCatching { applyWork(ctx, j) }.onFailure {
             failed++
@@ -419,14 +441,32 @@ object Scheduler {
         return failed
     }
 
+    /** All the queued work of a sync that is gone: its schedule, a run waiting for the network, a manual run still queued. */
+    internal fun cancelQueued(ctx: Context, jobId: String) {
+        val wm = WorkManager.getInstance(ctx)
+        wm.cancelUniqueWork(name(jobId))
+        wm.cancelUniqueWork("run-$jobId")
+        wm.cancelUniqueWork("radio-$jobId")
+        OfflineQueue.cancel(ctx, jobId)
+    }
+
     fun cancel(ctx: Context, jobId: String) {
-        WorkManager.getInstance(ctx).cancelUniqueWork(name(jobId))
+        cancelQueued(ctx, jobId)
         // A deleted radio sync stops listening (and its alarm goes) at once.
         RadioPlan.refresh(ctx, start = false)
     }
 
     fun applyAll(ctx: Context) {
         val store = Store.get(ctx)
+        // Work of syncs deleted meanwhile (an old install, a crash between the save and the cancel): it would only log "no longer in the list".
+        runCatching {
+            OfflineQueue.init(ctx)
+            val ids = store.data.jobs.map { it.id }.toSet()
+            OfflineQueue.waiting.value.filter { it != SyncWorker.ALL && it !in ids }.forEach {
+                cancelQueued(ctx, it)
+                Diagnostics.log(ctx, "sync", "cancelled queued work of ${it.take(8)}: no longer in the list")
+            }
+        }
         store.data.jobs.forEach { applyWork(ctx, it) }
         applyBackup(ctx)
         applyUnplayable(ctx)

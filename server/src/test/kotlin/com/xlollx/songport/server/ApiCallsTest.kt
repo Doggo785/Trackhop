@@ -84,6 +84,42 @@ class ApiCallsTest {
         assertEquals(404, call("PUT", "files/Library.xml?playlists=Nope", xml).code)
         val whole = call("PUT", "files/Library.xml?whole=true", xml)
         assertEquals(4, whole.obj["tracks"]!!.jsonPrimitive.content.toInt())
+        assertEquals(null, whole.obj["leftOut"])
+    }
+
+    // #92: a library's songs by filters, through the API: counted first (preview), then one playlist; never the library's own playlists.
+    @Test fun anItunesLibraryThroughTheApiMakesAPlaylistFromFilters() {
+        fun song(i: Int, extra: String) = "<key>$i</key><dict><key>Track ID</key><integer>$i</integer><key>Name</key><string>Song $i</string><key>Artist</key><string>Band</string>$extra</dict>"
+        val xml = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Tracks</key><dict>" +
+            song(1, "<key>Genre</key><string>Dance</string><key>Year</key><integer>1995</integer><key>Rating</key><integer>100</integer>") +
+            song(2, "<key>Genre</key><string>Dance</string><key>Year</key><integer>2005</integer><key>Rating</key><integer>100</integer>") +
+            song(3, "<key>Genre</key><string>Dance</string><key>Year</key><integer>1996</integer><key>Rating</key><integer>40</integer>") +
+            "</dict><key>Playlists</key><array><dict><key>Name</key><string>Run</string><key>Playlist Items</key><array><dict><key>Track ID</key><integer>1</integer></dict></array></dict></array></dict></plist>"
+        val preview = call("PUT", "files/Library.xml?genre=Dance&year=1990-1999&rating=4&preview=true", xml)
+        assertEquals(preview.text, 200, preview.code)
+        assertEquals("1", preview.obj.s("matches"))
+        assertEquals("Dance · 1990s · 4★+", preview.obj.s("name"))
+        assertFalse(File(data, "csv/Nineties.csv").exists())
+        val made = call("PUT", "files/Library.xml?genre=Dance&year=1990-1999&rating=4&name=Nineties", xml)
+        assertEquals(made.text, 201, made.code)
+        assertEquals(listOf("Nineties.csv"), made.obj["files"]!!.jsonArray.map { it.jsonObject.s("name") })
+        assertEquals(400, call("PUT", "files/Library.xml?year=abc", xml).code)
+    }
+
+    // #103: what of a library is not a song in the person's files is left out, and the answer says how much and why.
+    @Test fun aLibrarysRadioAndPodcastsAreLeftOutAndSaidSo() {
+        fun entry(i: Int, extra: String) = "<key>$i</key><dict><key>Track ID</key><integer>$i</integer><key>Name</key><string>Entry $i</string><key>Artist</key><string>Band</string>$extra</dict>"
+        val xml = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Tracks</key><dict>" +
+            entry(1, "<key>Track Type</key><string>File</string>") +
+            entry(2, "<key>Track Type</key><string>URL</string>") + entry(3, "<key>Track Type</key><string>URL</string>") +
+            entry(4, "<key>Track Type</key><string>File</string><key>Podcast</key><true/>") +
+            "</dict><key>Playlists</key><array></array></dict></plist>"
+        val r = call("PUT", "files/Library.xml", xml)
+        assertEquals(r.text, 201, r.code)
+        assertEquals("1", r.obj.s("tracks"))
+        val left = r.obj["leftOut"]!!.jsonObject
+        assertEquals("3", left.s("total")); assertEquals("2", left.s("radio")); assertEquals("1", left.s("podcasts")); assertEquals("0", left.s("cloud"))
+        assertTrue(left.s("text")!!.contains("internet radio: 2"))
     }
 
     // #67: any format through the API is read a piece at a time; one cut short adds nothing.
@@ -422,6 +458,9 @@ class ApiCallsTest {
 
         assertTrue(call("GET", "wanted?format=csv").text.startsWith("title,artist,album,duration_ms,isrc,musicbrainz_id,syncs,first_seen\r\nHey Jude,The Beatles,Hey Jude,431000,GBAYE0601690,b2181aae"))
         assertEquals("The Beatles - Hey Jude\nBlack Sabbath - Paranoid\n", call("GET", "wanted?format=text").text)
+        val simple = call("GET", "wanted?format=simple").text
+        assertTrue(simple, simple.startsWith("artist,title,album,length\r\nThe Beatles,Hey Jude,Hey Jude,431\r\n"))
+        assertEquals(simple, call("GET", "wanted?format=simple_csv").text)
         assertTrue(call("GET", "wanted?format=m3u").text.startsWith("#EXTM3U"))
         assertEquals("""[{"MusicBrainzId":"b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d","ArtistName":"The Beatles"}]""", call("GET", "wanted?format=lidarr").text)
 
@@ -553,6 +592,43 @@ class ApiCallsTest {
         assertEquals(200, call("DELETE", "syncs/$id").code)
         assertEquals(null, env.store.job(id))
         assertEquals(404, call("DELETE", "syncs/$id").code)
+    }
+
+    // #80: the stars iTunes derived from the album, copied only with copyRatings and when asked.
+    @Test fun copyComputedRatingsGoesWithCopyRatings() {
+        val made = call("POST", "syncs", """{"source":{"service":"csv","playlist":"In"},"target":{"service":"csv","playlist":"Out"},"copyRatings":true,"copyComputedRatings":true}""")
+        assertEquals(made.text, 201, made.code)
+        val id = made.obj.s("id")!!
+        assertEquals("true", made.obj.s("copyComputedRatings"))
+        assertTrue(env.store.job(id)!!.copyComputedRatings)
+        // Ratings off: the derived ones too.
+        assertEquals("false", call("PATCH", "syncs/$id", """{"copyRatings":false}""").obj.s("copyComputedRatings"))
+        assertFalse(env.store.job(id)!!.copyComputedRatings)
+        // Alone, without the ratings: refused, nothing changed.
+        assertEquals(400, call("PATCH", "syncs/$id", """{"copyComputedRatings":true}""").code)
+        assertEquals("true", call("PATCH", "syncs/$id", """{"copyRatings":true,"copyComputedRatings":true}""").obj.s("copyComputedRatings"))
+        assertEquals("false", call("PATCH", "syncs/$id", """{"copyComputedRatings":false}""").obj.s("copyComputedRatings"))
+        assertTrue(env.store.job(id)!!.copyRatings)
+    }
+
+    @Test fun copyCoverIsOnUnlessTurnedOff() {
+        val made = call("POST", "syncs", """{"source":{"service":"csv","playlist":"In"},"target":{"service":"csv","playlist":"Out"}}""")
+        val id = made.obj.s("id")!!
+        assertEquals("true", made.obj.s("copyCover"))
+        assertEquals("false", call("PATCH", "syncs/$id", """{"copyCover":false}""").obj.s("copyCover"))
+        assertFalse(env.store.job(id)!!.copyCover)
+    }
+
+    // #103: the last run's not found searched again on the next run, as the app's "Retry the N".
+    @Test fun aRunCanSearchTheLastNotFoundAgain() {
+        env.store.upsertJob(SyncJob("nf", "Not found", PlaylistRef("csv", "In", "In"), PlaylistRef("subsonic", "p", "p")))
+        env.store.putMisses(listOf("a", "b").map { com.xlollx.songport.data.FileStore.cacheKey("csv", it, "subsonic") })
+        env.store.addReport(SyncReport("r1", "nf", "Not found", 1, 0, unmatchedTracks = listOf(Track("a", "A"), Track("b", "B"))))
+        val r = call("POST", "syncs/nf/run", """{"retryNotFound":true}""")
+        assertEquals(r.text, 202, r.code)
+        assertEquals("2", r.obj.s("retriedNotFound"))
+        assertFalse(env.store.cachedMiss("csv", "a", "subsonic"))
+        assertFalse(env.store.cachedMiss("csv", "b", "subsonic"))
     }
 
     @Test fun copyRatingsIsTakenAndGivenBack() {

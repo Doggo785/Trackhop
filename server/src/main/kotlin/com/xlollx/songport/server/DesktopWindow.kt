@@ -66,9 +66,15 @@ class DesktopWindow(private val url: String) {
             event.browser = probe
         }
         s.addListener(SWT.Close) { event ->
-            if (tray != null) { event.doit = false; s.isVisible = false } else quit()
+            when {
+                tray == null -> quit()
+                // GNOME: the tray icon may not show; minimised, the window stays in the dock to come back to.
+                DesktopApp.trayMayBeInvisible() -> { event.doit = false; s.minimized = true }
+                else -> { event.doit = false; s.isVisible = false }
+            }
         }
-        browser.url = url
+        // Through /unlock: this window is the owner's (LocalOwner), unlike other programs on 127.0.0.1.
+        browser.url = LocalOwner.openUrl(url)
         s.setSize(1180, 820)
         s.open()
         shell = s
@@ -84,24 +90,33 @@ class DesktopWindow(private val url: String) {
         val menu = Menu(Shell(display), SWT.POP_UP)
         fun entry(text: String, style: Int = SWT.PUSH, action: (MenuItem) -> Unit) =
             MenuItem(menu, style).apply { this.text = text; addListener(SWT.Selection) { action(this) } }
-        entry("Open Trackhop") { if (!show()) DesktopApp.openBrowser(url) }
-        entry("Open in the browser") { DesktopApp.openBrowser(url) }
+        entry("Open Trackhop") { if (!show()) DesktopApp.openBrowser(LocalOwner.openUrl(url)) }
+        entry("Open in the browser") { DesktopApp.openBrowser(LocalOwner.openUrl(url)) }
         if (Autostart.available) entry("Start with the computer", SWT.CHECK) { Autostart.set(it.selection) }.selection = Autostart.enabled()
+        if (CommandLinePath.available) entry("Use trackhop-cli in terminals", SWT.CHECK) { CommandLinePath.set(it.selection) }.selection = CommandLinePath.enabled()
         MenuItem(menu, SWT.SEPARATOR)
         entry("Quit Trackhop") { quit() }
         item.addListener(SWT.MenuDetect) { menu.isVisible = true }
-        item.addListener(SWT.DefaultSelection) { if (!show()) DesktopApp.openBrowser(url) }
-        item.addListener(SWT.Selection) { if (!windows) if (!show()) DesktopApp.openBrowser(url) }
+        item.addListener(SWT.DefaultSelection) { if (!show()) DesktopApp.openBrowser(LocalOwner.openUrl(url)) }
+        item.addListener(SWT.Selection) { if (!windows) if (!show()) DesktopApp.openBrowser(LocalOwner.openUrl(url)) }
         tray = item
         return true
     }
 
     /** [show] from any thread (a second start asking the running one). */
-    fun showLater() = display.asyncExec { if (!show()) DesktopApp.openBrowser(url) }
+    fun showLater() = display.asyncExec { if (!show()) DesktopApp.openBrowser(LocalOwner.openUrl(url)) }
 
     /** The event loop, until Trackhop quits. */
     fun run() {
-        while (!display.isDisposed) if (!display.readAndDispatch()) display.sleep()
+        while (!display.isDisposed) {
+            // An error of a listener (SWT, the web engine) is written down and the loop goes on: ending
+            // it left the server running with a dead tray icon and no window to bring back.
+            try {
+                if (!display.readAndDispatch()) display.sleep()
+            } catch (t: Throwable) {
+                Log.add("desktop", "window: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
     }
 
     /** Called from any thread (the page's Quit button). */

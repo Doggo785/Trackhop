@@ -5,6 +5,7 @@ import com.xlollx.songport.providers.LocalFilesProvider
 import com.xlollx.songport.providers.Providers
 import com.xlollx.songport.server.Html.h
 import com.xlollx.songport.sync.CsvCodec
+import com.xlollx.songport.sync.LibraryStars
 import com.xlollx.songport.sync.NamePatterns
 import com.xlollx.songport.sync.PlaylistFiles
 import kotlinx.coroutines.runBlocking
@@ -100,7 +101,36 @@ Or a regular expression after <code>re:</code> with named groups, such as <code>
 <label for="pttext">One song per line: Artist - Title (numbers in front and a file's own patterns are understood)</label><textarea id="pttext" name="text" rows="6" required placeholder="Moderat - A New Error&#10;Bonobo - Kerala"></textarea>
 <p><button>Save as a File playlist</button></p></form>""",
     )
+    if (files.isNotEmpty()) sb.append(starsCard())
     return sb.toString()
+}
+
+/**
+ * "Copy stars for the whole library" (#102): the stars of every rated song in the files go to a
+ * server that takes ratings, with no playlist made there (core LibraryStars, as in the app).
+ */
+private fun Web.starsCard(): String {
+    val targets = LibraryStars.targets(env, Providers.connectors())
+    val head = """<div class="card"><h3>Copy stars for the whole library</h3>
+<p class="muted">Every song you rated in your files (an iTunes or Music library) gets the same stars on the server you pick. No playlist is made there. Songs the server doesn't have are listed for review, as in a sync.</p>"""
+    if (targets.isEmpty()) return head + """<p class="muted">Connect a server that takes star ratings first, such as Navidrome.</p></div>"""
+    return head + """<form method="post" action="/files/stars"><label for="starsTo">Copy the stars to</label><select id="starsTo" name="target">""" +
+        targets.joinToString("") { """<option value="${h(it.id)}">${h(it.label(env))}</option>""" } +
+        """</select><label class="check"><input type="checkbox" name="computed"> Copy album-derived stars too <span class="muted">(a song you never rated takes the stars iTunes shows hollow, from its album)</span></label>
+<p><button>Copy stars</button></p></form></div>"""
+}
+
+/** The form of [starsCard]: the stars-only sync to the server picked, saved (the same one each time) and started. */
+internal fun Web.libraryStars(r: Web.Req) {
+    val target = LibraryStars.targets(env, Providers.connectors()).firstOrNull { it.id == r.form["target"] }
+        ?: return redirect(r.ex, "/connectors/csv?err=${q("Pick a server that takes star ratings.")}")
+    val job = LibraryStars.job(
+        env.store.job(LibraryStars.jobId(target.id)), target, r.form["computed"] == "on",
+        name = "Stars of the whole library", sourceName = "Whole library (every file)", targetName = "★ Stars only, no playlist",
+    )
+    env.store.upsertJob(job)
+    runner.start(job)
+    redirect(r.ex, "/syncs/${q(job.id)}")
 }
 
 /** "Paste a playlist": the text's lines as a File playlist (PlaylistFiles.parseText, with the user's own patterns). The file's name and its songs. */
@@ -218,12 +248,12 @@ internal fun Web.nameChoiceRefused(form: Map<String, String>): String? {
  */
 internal fun Web.importUploaded(fileName: String, input: java.io.InputStream): String {
     val name = fileName.substringAfterLast('/').substringAfterLast('\\')
-    var leftOut = 0
+    var leftOut = com.xlollx.songport.sync.ItunesLibrary.LeftOut()
     val n = runCatching { LocalFilesProvider.importStream(env, name, PlaylistFiles.reader(input), onLeftOut = { leftOut = it }).trackCount }
         .getOrElse { return "/connectors/csv?err=${q("Nothing was added from $name: ${it.message ?: "could not read the file"}")}" }
     if (n == 0) return "/connectors/csv?err=${q("No tracks found in $name.")}"
     env.log("files", "imported $name: $n tracks")
-    val skipped = if (leftOut > 0) " $leftOut entries were left out: they are not songs in your files (internet radio, songs only in the cloud, podcasts or videos)." else ""
+    val skipped = leftOut.text()?.let { " $it" } ?: ""
     return "/connectors/csv?ok=${q("Added $name: $n tracks.$skipped")}"
 }
 
@@ -239,18 +269,20 @@ internal fun Web.tools(r: Web.Req, rest: List<String>) {
         "backup", "dedupe", "unplayable", "mbtags" -> toolPage(r, rest[0])
         "ai" -> aiTool(r)
         "stats" -> statsPage(r)
-        "api" -> apiPage(r)
+        "api" -> if (rest.getOrNull(1) == "recipes") apiRecipesPage(r) else apiPage(r)
         "config" -> configPage(r)
         "lyrics" -> lyricsPage(r)
         // Discover's pages of 1.18: not found until the release switch is on (Features).
         "releases" -> if (Features.v2) releasesTool(r) else notFound(r)
         "wanted" -> wantedPage(r)
+        "devicelogs" -> deviceLogsPage(r)
         "notfound" -> notFoundPage(r)
         "plex" -> plexPage(r, rest.drop(1))
         "concerts" -> if (Features.v2) concertsPage(r) else notFound(r)
         "setlists" -> if (Features.v2) setlistsPage(r) else notFound(r)
         "records" -> if (Features.v2) recordsPage(r) else notFound(r)
         "transfers" -> transfersPage(r)
+        "copies" -> destinationCopiesPage(r, rest.drop(1))
         "scan" -> scanPage(r)
         "twins" -> twinsPage(r)
         "addlink" -> addLinkPage(r)
@@ -284,6 +316,7 @@ private fun Web.toolsIndex(r: Web.Req) {
     tool("/connectors/csv", "File playlists", "Upload a playlist file to sync it anywhere; download the ones Trackhop saved.")
     tool("/tools/notfound", "Songs not found", "The songs your syncs could not find, on every service, each once: download them (CSV, M3U, text, JSON, Lidarr) or save them as a File playlist to sync anywhere.")
     tool("/tools/wanted", "Missing on my server", "The tracks of your playlists that your Navidrome, Jellyfin, Emby, Plex, Lyrion or Mopidy server does not have, each once: by album, tick what you got, download the list (CSV, M3U, text, Lidarr).")
+    tool("/tools/devicelogs", "Device logs", "The logs your Trackhop app sent to this server (Log › Send to my server), per phone, kept for a few days: read, download or delete them.")
     if (Features.v2) tool("/tools/records", "Records and merch", "The CDs, vinyl and cassettes of a playlist's artists on Discogs, the merch in their own shops, their official sites and shops, and searches on shops: plain links.")
     tool("/tools/myrecords", "My records", "Your Discogs collection, with what it is worth, and your wantlist, with the copies for sale; the collection's songs as a playlist.")
     if (Features.v2) tool("/tools/concerts", "Concerts", "The upcoming concerts of a playlist's artists in a country, from Ticketmaster and MusicBrainz, with links to the tickets.")

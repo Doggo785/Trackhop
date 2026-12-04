@@ -3,10 +3,16 @@ package com.xlollx.songport.server
 import com.xlollx.songport.platform.BuildDefaults
 import com.xlollx.songport.providers.DeezerProvider
 import com.xlollx.songport.providers.EmbyProvider
+import com.xlollx.songport.providers.FunkwhaleProvider
+import com.xlollx.songport.providers.IBroadcastProvider
 import com.xlollx.songport.providers.KoelProvider
+import com.xlollx.songport.providers.SynologyProvider
 import com.xlollx.songport.providers.JellyfinProvider
 import com.xlollx.songport.providers.LastFmProvider
 import com.xlollx.songport.providers.ListenBrainzProvider
+import com.xlollx.songport.providers.KkboxProvider
+import com.xlollx.songport.providers.LibreFmProvider
+import com.xlollx.songport.providers.MalojaProvider
 import com.xlollx.songport.providers.LyrionProvider
 import com.xlollx.songport.providers.MopidyProvider
 import com.xlollx.songport.providers.LocalFilesProvider
@@ -45,6 +51,8 @@ fun installServerConnectors(officialOnly: Boolean = false) {
     // Apple Music removals by writing the whole list (an undocumented endpoint): not in the Microsoft Store's package.
     com.xlollx.songport.providers.AppleMusicProvider.fullListWrites = !officialOnly
     if (!officialOnly) com.xlollx.songport.sync.TikTokShare.recognizer = ServerAudio.recognizer
+    // Spotify's own charts in the Charts source (the Spotify (web) session; unofficial, so not in the Microsoft Store's package).
+    com.xlollx.songport.providers.SpotifyCharts.reader = com.xlollx.songport.providers.SpotifyCharts.readerFor(!officialOnly) { SpotifyChartsServer }
     installServerConnectorsOnly(officialOnly)
 }
 
@@ -55,21 +63,34 @@ private fun installServerConnectorsOnly(officialOnly: Boolean) = Providers.insta
         Factory(YouTubeProvider.SERVICE) { YouTubeProvider(it) },
         Factory(YtmServerProvider.SERVICE) { YtmServerProvider(it) }.takeUnless { officialOnly },
         Factory(TidalProvider.SERVICE) { TidalProvider(it) },
+        Factory(IBroadcastProvider.SERVICE) { IBroadcastProvider(it) },
         Factory(DeezerProvider.SERVICE) { DeezerProvider(it) },
         Factory(DeezerWebServerProvider.SERVICE) { DeezerWebServerProvider(it) }.takeUnless { officialOnly },
+        Factory(com.xlollx.songport.providers.JamendoProvider.SERVICE) { com.xlollx.songport.providers.JamendoProvider(it) },
+        Factory(com.xlollx.songport.providers.AudiusProvider.SERVICE) { com.xlollx.songport.providers.AudiusProvider(it) },
         Factory(LiveOneWebServerProvider.SERVICE) { LiveOneWebServerProvider(it) }.takeUnless { officialOnly },
         Factory(AnghamiWebServerProvider.SERVICE) { AnghamiWebServerProvider(it) }.takeUnless { officialOnly },
         Factory(QobuzWebServerProvider.SERVICE) { QobuzWebServerProvider(it) }.takeUnless { officialOnly },
         Factory(GaanaWebServerProvider.SERVICE) { GaanaWebServerProvider(it) }.takeUnless { officialOnly },
+        Factory(AudiomackWebServerProvider.SERVICE) { AudiomackWebServerProvider(it) }.takeUnless { officialOnly },
+        Factory(TunefindWebServerProvider.SERVICE) { TunefindWebServerProvider(it) }.takeUnless { officialOnly },
         Factory(SubsonicProvider.SERVICE) { SubsonicProvider(it) },
         Factory(KoelProvider.SERVICE) { KoelProvider(it) },
+        Factory(FunkwhaleProvider.SERVICE) { FunkwhaleProvider(it) },
+        Factory(SynologyProvider.SERVICE) { SynologyProvider(it) },
         Factory(JellyfinProvider.SERVICE) { JellyfinProvider(it) },
         Factory(EmbyProvider.SERVICE) { EmbyProvider(it) },
         Factory(PlexProvider.SERVICE) { PlexProvider(it) },
         Factory(LyrionProvider.SERVICE) { LyrionProvider(it) },
         Factory(MopidyProvider.SERVICE) { MopidyProvider(it) },
+        Factory(MalojaProvider.SERVICE) { MalojaProvider(it) },
         Factory(LastFmProvider.SERVICE) { LastFmProvider(it) },
+        Factory(LibreFmProvider.SERVICE) { LibreFmProvider(it) },
         Factory(ListenBrainzProvider.SERVICE) { ListenBrainzProvider(it) },
+        Factory(com.xlollx.songport.providers.OsuProvider.SERVICE) { com.xlollx.songport.providers.OsuProvider(it) },
+        Factory(com.xlollx.songport.providers.BeatSaberProvider.SERVICE) { com.xlollx.songport.providers.BeatSaberProvider(it) },
+        Factory(com.xlollx.songport.providers.CloneHeroProvider.SERVICE) { com.xlollx.songport.providers.CloneHeroProvider(it) },
+        Factory(KkboxProvider.SERVICE) { KkboxProvider(it) },
         // A radio station, one connector per station (2.2): titles the station sends, so on every build.
         Factory(com.xlollx.songport.sync.RadioConnectors.SERVICE) { com.xlollx.songport.providers.RadioProvider(it) },
     ),
@@ -87,6 +108,7 @@ private fun installServerConnectorsOnly(officialOnly: Boolean) = Providers.insta
         QqMusicProvider.takeUnless { officialOnly },
         JioSaavnProvider.takeUnless { officialOnly },
         GaanaProvider.takeUnless { officialOnly },
+        com.xlollx.songport.providers.TunefindProvider.takeUnless { officialOnly },
     ),
 )
 
@@ -102,6 +124,9 @@ class Config(
     /** Where the browser reaches this server: OAuth sign-ins come back to <url>/callback. */
     val baseUrl = (env["SONGPORT_URL"]?.takeIf { it.isNotBlank() } ?: "http://$defaultHost:$port").trimEnd('/')
     val password = env["SONGPORT_PASSWORD"]?.takeIf { it.isNotEmpty() }
+    /** Without [password]: the names the pages answer to besides IP addresses and local names (Web.localName): [baseUrl]'s host and SONGPORT_HOSTS (separated by commas). */
+    val extraHosts: Set<String> = (env["SONGPORT_HOSTS"].orEmpty().split(',', ' ') + baseUrl.substringAfter("://", "").substringBefore('/'))
+        .map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
     /**
      * The user name that goes with [password]: set, the browser's sign-in asks for exactly this one
      * (otherwise any name will do, as before); with [multiUser], the admin's name instead of "admin".
@@ -180,11 +205,13 @@ fun launch(
     // A first start: the services the server offers are not listed until the user adds them, as in the app.
     if (!env.store.data.settings.connectorsInit) env.store.updateSettings { it.copy(connectorsInit = true) }
 
+    env.notWritable()?.let { env.log("storage", "Trackhop cannot save: $it") }
     // What the last stop cut short (a sync run by hand, a long tool): said, never started again.
     runCatching { RunMarks.afterRestart(env) }.onFailure { env.log("server", "the runs interrupted by the restart could not be read: ${it.message}") }
 
     val runner = Runner(env, edition)
     val web = Web(env, runner, Auth(env), config.password, version, edition, onQuit, onShow, account, sharedRoot, config.user)
+    web.extraHosts = config.extraHosts
     return Launched(env, runner, web, version, config, edition)
 }
 

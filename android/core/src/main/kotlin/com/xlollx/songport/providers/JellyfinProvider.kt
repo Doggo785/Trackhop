@@ -5,6 +5,7 @@ import com.xlollx.songport.data.Tokens
 import com.xlollx.songport.model.Playlist
 import com.xlollx.songport.model.ProviderException
 import com.xlollx.songport.model.Track
+import com.xlollx.songport.net.CoverAuth
 import com.xlollx.songport.net.Http
 import com.xlollx.songport.net.arr
 import com.xlollx.songport.net.bool
@@ -36,33 +37,58 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
     override val supportsAlbums = true
     override val supportsArtists = true
     override val matchesByMbid = true
+    override val matchesByPath = true
     // A Jellyfin user may have no password (the server allows it, as its public demo does): may stay empty.
     override val loginForm = LoginForm(needsUrl = true, needsUser = true, needsSecret = true, hintName = "login_hint_jellyfin", secretOptional = true)
 
-    // Client and DeviceId stay "Songport" after the rename to Trackhop: they are identifiers, not a
-    // name the user reads, and Jellyfin files existing sign-ins under them in its Devices list.
-    private fun authHeader(token: String?) =
-        "MediaBrowser Client=\"Songport\", Device=\"Android\", DeviceId=\"songport-android\", Version=\"1.0\"" +
+    // Client stays "Songport" after the rename to Trackhop: an identifier, not a name the user reads.
+    private fun authHeader(token: String?, device: String) =
+        "MediaBrowser Client=\"Songport\", Device=\"Android\", DeviceId=\"$device\", Version=\"1.0\"" +
             (token?.let { ", Token=\"$it\"" } ?: "")
 
     /** The headers of every call: Jellyfin's "Authorization: MediaBrowser …" (Emby overrides it). */
-    protected open fun headers(token: String?): Map<String, String> =
-        mapOf("Authorization" to authHeader(token), "Accept" to "application/json")
+    protected open fun headers(token: String?, device: String): Map<String, String> =
+        mapOf("Authorization" to authHeader(token, device), "Accept" to "application/json")
+
+    /**
+     * The DeviceId every sign-in before 2.3 sent, the same on every phone and server: Jellyfin ends the
+     * sessions of a user on the same DeviceId at each new sign-in, so a phone and a Docker signed in to
+     * the same user threw each other out. Kept for those sign-ins (their token is filed under it) until
+     * the next one, which gets its own ([newDeviceId]).
+     */
+    protected open val legacyDeviceId: String get() = "songport-android"
+
+    /**
+     * The DeviceId of a new sign-in: this installation's own id ([ConfigBackup.deviceId], random,
+     * never copied by a backup), and the account slot, so two devices or two accounts never share one.
+     */
+    protected fun newDeviceId(ctx: Env): String =
+        "songport-" + com.xlollx.songport.data.ConfigBackup.deviceId(ctx) + if (slot.isEmpty()) "" else "-$slot"
+
+    /** The DeviceId [t] was signed in with: its own, or the old shared one for a sign-in made before 2.3. */
+    protected fun deviceOf(t: Tokens): String = t.extra[DEVICE] ?: legacyDeviceId
+
+    /** A signed-in call the server refused (401): the token is no longer valid there, a new sign-in is needed. */
+    protected fun signInRefused(): ProviderException = sessionRefused(displayName)
+
+    /** Its session renewed the way "Reconnect" and the keep-alive ask: one signed-in call, a 401 being a session gone. */
+    override suspend fun keepAlive(ctx: Env): KeepAlive = KeepAlive.probe(ctx, this) { playlists(ctx) }
 
     /** Where the API lives under the server's address (Emby: under /emby). */
     protected open fun apiRoot(base: String): String = base
 
     override suspend fun login(ctx: Env, url: String, user: String, secret: String) {
         val base = normalizeUrl(url)
+        val device = newDeviceId(ctx)
         val resp = Http.send(
             "POST", "${apiRoot(base)}/Users/AuthenticateByName",
-            headers(null),
+            headers(null, device),
             Http.jsonBody(jsonObj("Username" to user.trim(), "Pw" to secret).toString()),
         )
         if (!resp.ok) throw ProviderException("$displayName: login failed (HTTP ${resp.code})")
         val j = parseJson(resp.body)
         val token = j["AccessToken"].str ?: throw ProviderException("$displayName: no token")
-        save(ctx, Tokens(accessToken = token, userId = j["User"]["Id"].str ?: "", userName = user.trim(), extra = mapOf("url" to base)))
+        save(ctx, Tokens(accessToken = token, userId = j["User"]["Id"].str ?: "", userName = user.trim(), extra = mapOf("url" to base, DEVICE to device)))
     }
 
     /**
@@ -72,40 +98,43 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
      */
     open val supportsQuickConnect: Boolean get() = true
 
-    class QuickConnect(val base: String, val secret: String, val code: String)
+    /** [device]: the DeviceId the code was asked with, which its sign-in keeps (Jellyfin ties the two). */
+    class QuickConnect(val base: String, val secret: String, val code: String, val device: String = "")
 
     /** Asks the server for a code to approve. Throws with a clear message when Quick Connect is off. */
     suspend fun quickConnectStart(ctx: Env, url: String): QuickConnect {
         val base = normalizeUrl(url)
         val root = apiRoot(base)
-        val enabled = Http.send("GET", "$root/QuickConnect/Enabled", headers(null))
+        val device = newDeviceId(ctx)
+        val enabled = Http.send("GET", "$root/QuickConnect/Enabled", headers(null, device))
         if (enabled.ok && enabled.body.trim().equals("false", ignoreCase = true)) throw ProviderException(ctx.text("jellyfin_qc_off"))
         // POST since Jellyfin 10.9; 10.8 answered GET.
-        var resp = Http.send("POST", "$root/QuickConnect/Initiate", headers(null))
-        if (resp.code == 404 || resp.code == 405) resp = Http.send("GET", "$root/QuickConnect/Initiate", headers(null))
+        var resp = Http.send("POST", "$root/QuickConnect/Initiate", headers(null, device))
+        if (resp.code == 404 || resp.code == 405) resp = Http.send("GET", "$root/QuickConnect/Initiate", headers(null, device))
         if (resp.code == 401 || resp.code == 403 || resp.code == 404) throw ProviderException(ctx.text("jellyfin_qc_off"))
         if (!resp.ok) throw ProviderException("$displayName: Quick Connect failed (HTTP ${resp.code})")
         val j = parseJson(resp.body)
         val secret = j["Secret"].str ?: throw ProviderException("$displayName: Quick Connect failed (no secret)")
         val code = j["Code"].str ?: throw ProviderException("$displayName: Quick Connect failed (no code)")
-        return QuickConnect(base, secret, code)
+        return QuickConnect(base, secret, code, device)
     }
 
     /** True once the code is approved and the sign-in saved; false while the server still waits. */
     suspend fun quickConnectPoll(ctx: Env, qc: QuickConnect): Boolean {
         val root = apiRoot(qc.base)
-        val r = Http.send("GET", "$root/QuickConnect/Connect?Secret=${Http.enc(qc.secret)}", headers(null))
+        val device = qc.device.ifEmpty { newDeviceId(ctx) }
+        val r = Http.send("GET", "$root/QuickConnect/Connect?Secret=${Http.enc(qc.secret)}", headers(null, device))
         if (r.code == 404) throw ProviderException(ctx.text("jellyfin_qc_expired"))
         if (!r.ok) throw ProviderException("$displayName: Quick Connect failed (HTTP ${r.code})")
         if (parseJson(r.body)["Authenticated"].bool != true) return false
         val a = Http.send(
-            "POST", "$root/Users/AuthenticateWithQuickConnect", headers(null),
+            "POST", "$root/Users/AuthenticateWithQuickConnect", headers(null, device),
             Http.jsonBody(jsonObj("Secret" to qc.secret).toString()),
         )
         if (!a.ok) throw ProviderException("$displayName: login failed (HTTP ${a.code})")
         val j = parseJson(a.body)
         val token = j["AccessToken"].str ?: throw ProviderException("$displayName: no token")
-        save(ctx, Tokens(accessToken = token, userId = j["User"]["Id"].str ?: "", userName = j["User"]["Name"].str ?: "", extra = mapOf("url" to qc.base)))
+        save(ctx, Tokens(accessToken = token, userId = j["User"]["Id"].str ?: "", userName = j["User"]["Name"].str ?: "", extra = mapOf("url" to qc.base, DEVICE to device)))
         return true
     }
 
@@ -113,9 +142,10 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
         val t = creds(ctx)
         val resp = Http.send(
             method, "${apiRoot(t.extra["url"] ?: "")}$path",
-            headers(t.accessToken),
+            headers(t.accessToken, deviceOf(t)),
             body?.let { Http.jsonBody(it.toString()) },
         )
+        if (resp.code == 401) throw signInRefused()
         if (!resp.ok) throw ProviderException("$displayName API ${resp.code}: ${resp.body.take(200)}", code = resp.code)
         return parseJson(resp.body)
     }
@@ -201,6 +231,8 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
             // the track of one release there, and the recording on Emby and older servers. Either one
             // says the file is tagged; only a recording id can equal the one a search asks for.
             mbids = listOfNotNull(MusicBrainz.mbid(i["ProviderIds"]["MusicBrainzRecording"].str), MusicBrainz.mbid(i["ProviderIds"]["MusicBrainzTrack"].str)).distinct(),
+            // The file, where asked for ([SONG_FIELDS]): the same file as a library's song is that song (#103).
+            path = i["Path"].str?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -261,35 +293,77 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
     override suspend fun saveLyrics(ctx: Env, track: Track, text: String, synced: Boolean): Boolean {
         val t = creds(ctx)
         val root = apiRoot(t.extra["url"] ?: "")
-        val now = Http.send("GET", "$root/Audio/${Http.enc(track.id)}/Lyrics", headers(t.accessToken))
+        val now = Http.send("GET", "$root/Audio/${Http.enc(track.id)}/Lyrics", headers(t.accessToken, deviceOf(t)))
         if (now.ok) return false
         if (now.code != 404) throw ProviderException("$displayName: lyrics not checked (HTTP ${now.code})", code = now.code)
         val name = "${track.id}." + if (synced) "lrc" else "txt"
         val resp = Http.send(
             "POST", "$root/Audio/${Http.enc(track.id)}/Lyrics?fileName=${Http.enc(name)}",
-            headers(t.accessToken), Http.jsonBody(text, "text/plain; charset=utf-8"),
+            headers(t.accessToken, deviceOf(t)), Http.jsonBody(text, "text/plain; charset=utf-8"),
         )
         if (!resp.ok) throw ProviderException("$displayName: lyrics not saved (HTTP ${resp.code}${if (resp.code == 401 || resp.code == 403) ", an account allowed to manage lyrics is needed" else ""})", code = resp.code)
         return true
     }
 
-    override suspend fun playlists(ctx: Env): List<Playlist> =
-        userItems(ctx, "IncludeItemTypes=Playlist&Recursive=true&Fields=ChildCount")["Items"].arr
-            .mapNotNull { p -> Playlist(p["Id"].str ?: return@mapNotNull null, p["Name"].str ?: "", p["ChildCount"].int ?: -1) }
+    override suspend fun playlists(ctx: Env): List<Playlist> {
+        val items = userItems(ctx, "IncludeItemTypes=Playlist&Recursive=true&Fields=ChildCount")["Items"].arr
+        val root = coverRoot(ctx)
+        return items.mapNotNull { p -> Playlist(p["Id"].str ?: return@mapNotNull null, p["Name"].str ?: "", p["ChildCount"].int ?: -1, imageUrl = coverUrl(root, p)) }
+    }
 
     override suspend fun playlistInfo(ctx: Env, playlistId: String): Playlist {
         val p = userItem(ctx, playlistId)
-        return Playlist(playlistId, p["Name"].str ?: playlistId, p["ChildCount"].int ?: -1)
+        return Playlist(playlistId, p["Name"].str ?: playlistId, p["ChildCount"].int ?: -1, imageUrl = coverUrl(coverRoot(ctx), p))
+    }
+
+    /**
+     * Where this server's pictures are read, with the sign-in registered for them ([CoverAuth]): the
+     * same headers as every call, so a server that asks for a sign-in on images too gets one, and
+     * the token never goes in the picture's address.
+     */
+    private fun coverRoot(ctx: Env): String {
+        val t = creds(ctx)
+        val root = apiRoot(t.extra["url"] ?: "")
+        CoverAuth.register(root, CoverAuth.headers(headers(t.accessToken, deviceOf(t)) - "Accept"))
+        return root
+    }
+
+    /**
+     * [item]'s Primary picture, where the server lists one among its `ImageTags` (a playlist's own,
+     * or the collage Jellyfin makes of its albums); its tag in the address, so a new picture is a new
+     * address. `maxWidth`/`maxHeight`: both servers take them, and send a picture no larger.
+     */
+    internal fun coverUrl(root: String, item: JsonElement?): String? {
+        val id = item["Id"].str ?: return null
+        val tag = item["ImageTags"]["Primary"].str ?: return null
+        return "$root/Items/${Http.enc(id)}/Images/Primary?tag=${Http.enc(tag)}&maxWidth=600&maxHeight=600&quality=90"
+    }
+
+    /**
+     * The favourites of [query], page after page as [librarySongs] reads the library: a single page of
+     * [favouritesPage] left the rest out, and a sync with removals took them for removed.
+     */
+    private suspend fun favourites(ctx: Env, query: String): List<JsonElement> {
+        val out = ArrayList<JsonElement>()
+        val seen = HashSet<String>()
+        var offset = 0
+        while (true) {
+            val page = userItems(ctx, "$query&StartIndex=$offset&Limit=$favouritesPage")["Items"].arr
+            // A server that ignored StartIndex sends the first page again: stop there.
+            if (page.isNotEmpty() && !seen.add(page.first()["Id"].str ?: "")) return out
+            out += page
+            offset += page.size
+            if (page.size < favouritesPage) return out
+        }
     }
 
     override suspend fun tracks(ctx: Env, playlistId: String): List<Track> {
-        val answer = when (playlistId) {
-            MusicProvider.LIKED_ID -> userItems(ctx, "Filters=IsFavorite&IncludeItemTypes=Audio&Recursive=true&Limit=5000&Fields=ProviderIds")
-            MusicProvider.ALBUMS_ID -> userItems(ctx, "Filters=IsFavorite&IncludeItemTypes=MusicAlbum&Recursive=true&Limit=5000")
-            MusicProvider.ARTISTS_ID -> userItems(ctx, "Filters=IsFavorite&IncludeItemTypes=MusicArtist&Recursive=true&Limit=5000")
-            else -> api(ctx, "GET", "/Playlists/$playlistId/Items?UserId=${uid(ctx)}&Fields=ProviderIds")
+        val items = when (playlistId) {
+            MusicProvider.LIKED_ID -> favourites(ctx, "Filters=IsFavorite&IncludeItemTypes=Audio&Recursive=true&Fields=$SONG_FIELDS")
+            MusicProvider.ALBUMS_ID -> favourites(ctx, "Filters=IsFavorite&IncludeItemTypes=MusicAlbum&Recursive=true")
+            MusicProvider.ARTISTS_ID -> favourites(ctx, "Filters=IsFavorite&IncludeItemTypes=MusicArtist&Recursive=true")
+            else -> api(ctx, "GET", "/Playlists/$playlistId/Items?UserId=${uid(ctx)}&Fields=$SONG_FIELDS")["Items"].arr
         }
-        val items = answer["Items"].arr
         return when (playlistId) {
             MusicProvider.ALBUMS_ID -> items.mapNotNull { toAlbum(it) }
             MusicProvider.ARTISTS_ID -> items.mapNotNull { toArtist(it) }
@@ -300,11 +374,11 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
     /** Each song of the playlist (or of the favourites) with its `UserData.PlayCount` for the signed-in user. */
     override suspend fun playlistPlays(ctx: Env, playlistId: String): List<Listening.Play> {
         val answer = when {
-            playlistId == MusicProvider.LIKED_ID -> userItems(ctx, "Filters=IsFavorite&IncludeItemTypes=Audio&Recursive=true&Limit=5000&EnableUserData=true")
+            playlistId == MusicProvider.LIKED_ID -> favourites(ctx, "Filters=IsFavorite&IncludeItemTypes=Audio&Recursive=true&EnableUserData=true")
             MusicProvider.isLibrary(playlistId) -> return emptyList()
-            else -> api(ctx, "GET", "/Playlists/$playlistId/Items?UserId=${uid(ctx)}&EnableUserData=true")
+            else -> api(ctx, "GET", "/Playlists/$playlistId/Items?UserId=${uid(ctx)}&EnableUserData=true")["Items"].arr
         }
-        return answer["Items"].arr.mapNotNull { i -> toTrack(i)?.let { Listening.jellyfinPlay(i, it) } }
+        return answer.mapNotNull { i -> toTrack(i)?.let { Listening.jellyfinPlay(i, it) } }
     }
 
     /** The songs played most, sorted by the server itself (SortBy=PlayCount). */
@@ -323,13 +397,13 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
                 .mapNotNull { toArtist(it) }
         }
         // The search term matches names only ("Metallica Battery" finds nothing): the title, then the artist's songs first.
-        suspend fun find(term: String) = api(ctx, "GET", "/Items?UserId=${uid(ctx)}&searchTerm=${Http.enc(term)}&IncludeItemTypes=Audio&Recursive=true&Limit=25&Fields=ProviderIds")["Items"].arr
+        suspend fun find(term: String) = api(ctx, "GET", "/Items?UserId=${uid(ctx)}&searchTerm=${Http.enc(term)}&IncludeItemTypes=Audio&Recursive=true&Limit=25&Fields=$SONG_FIELDS")["Items"].arr
             .mapNotNull { toTrack(it) }
         // Emby finds an item by the id it is tagged with: the exact recording, whatever its title. The
         // answer is checked (a server that ignores the filter lists anything), and a refusal is no error.
         if (track.mbids.isNotEmpty()) mbidFilter(track.mbids)?.let { filter ->
             val tagged = try {
-                api(ctx, "GET", "/Items?UserId=${uid(ctx)}&$filter&IncludeItemTypes=Audio&Recursive=true&Limit=25&Fields=ProviderIds")["Items"].arr.mapNotNull { toTrack(it) }
+                api(ctx, "GET", "/Items?UserId=${uid(ctx)}&$filter&IncludeItemTypes=Audio&Recursive=true&Limit=25&Fields=$SONG_FIELDS")["Items"].arr.mapNotNull { toTrack(it) }
             } catch (e: ProviderException) { emptyList() }
             tagged.filter { c -> c.mbids.any { it in track.mbids } }.takeIf { it.isNotEmpty() }?.let { return it }
         }
@@ -352,7 +426,7 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
         val want = Matcher.normalizeArtist(name)
         val ids = artistIds(ctx, name, want)
         if (ids.isEmpty()) emptyList()
-        else api(ctx, "GET", "/Items?UserId=${uid(ctx)}&ArtistIds=${ids.joinToString(",")}&IncludeItemTypes=Audio&Recursive=true&Limit=$ARTIST_SONGS&Fields=ProviderIds")["Items"].arr
+        else api(ctx, "GET", "/Items?UserId=${uid(ctx)}&ArtistIds=${ids.joinToString(",")}&IncludeItemTypes=Audio&Recursive=true&Limit=$ARTIST_SONGS&Fields=$SONG_FIELDS")["Items"].arr
             .mapNotNull { toTrack(it) }
     } catch (e: ProviderException) { emptyList() }
 
@@ -442,7 +516,7 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
         val t = creds(ctx)
         val resp = Http.send(
             "POST", "${apiRoot(t.extra["url"] ?: "")}/Items/$playlistId/Images/Primary",
-            headers(t.accessToken),
+            headers(t.accessToken, deviceOf(t)),
             Http.jsonBody(java.util.Base64.getEncoder().encodeToString(jpeg), "image/jpeg"),
         )
         if (!resp.ok) throw ProviderException("$displayName: cover not set (HTTP ${resp.code}${if (resp.code == 403) ", an administrator account is needed" else ""})")
@@ -503,9 +577,15 @@ open class JellyfinProvider(override val slot: String = "") : CredentialsProvide
         /** How a server says it has no such route: the other form is tried then. */
         private val ROUTE_REFUSED = setOf(400, 404, 405)
         const val SERVICE = "jellyfin"
+        /** Where a sign-in keeps the DeviceId it was made with. */
+        const val DEVICE = "device"
         /** The most songs of one artist read when a title search found nothing close. */
         private const val ARTIST_SONGS = 2000
+        /** What a song is read with: its MusicBrainz ids and its file's path (#103). */
+        private const val SONG_FIELDS = "ProviderIds,Path"
         private const val LIBRARY_PAGE = 500
+        /** The favourites read per page (what a single read took before). */
+        internal var favouritesPage = 5000
 
         /**
          * jellyfin-web's search page with [query] filled in. The web client lives under /web with hash

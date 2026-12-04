@@ -34,6 +34,7 @@ internal object NotifyPages {
         is NotifTarget.Review -> "/syncs/${q(t.jobId)}/review/${q(t.reportId)}"
         is NotifTarget.Group -> "/multi/${q(t.groupId)}"
         is NotifTarget.Unplayable -> "/tools/unplayable"
+        is NotifTarget.Wanted -> "/tools/wanted" + (t.syncId?.let { "?sync=${q(it)}" } ?: "")
         NotifTarget.Followed -> "/tools/alerts"
         is NotifTarget.Link -> t.url
         is NotifTarget.Account -> "/connectors/${q(t.connectorId)}"
@@ -65,6 +66,7 @@ internal fun Web.notificationHistoryPage(r: Web.Req) {
         history.settle()
         return redirect(r.ex, "/notifications")
     }
+    com.xlollx.songport.notify.Greetings.post(history)
     history.settle()
     val list = history.entries.value
     val body = StringBuilder()
@@ -105,6 +107,7 @@ internal fun Web.apiNotifyHistory(method: String, rest: List<String>, body: () -
     val history = NotifyHistory.of(env)
     when {
         rest.size == 2 && method == "GET" -> {
+            com.xlollx.songport.notify.Greetings.post(history)
             history.settle()
             val l = history.entries.value
             json(200, buildJsonObject { put("unread", NotifyHistory.unread(l)); put("entries", JsonArray(l.map { NotifyPages.json(it) })) })

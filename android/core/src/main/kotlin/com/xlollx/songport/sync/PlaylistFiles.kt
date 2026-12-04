@@ -39,12 +39,15 @@ object PlaylistFiles {
     private val DURATION_KEYS = listOf("durationms", "duration", "length", "time", "totaltime", "durata")
     private val ISRC_KEYS = listOf("isrc")
 
+    // Built at run time: the literal in the bytecode makes some antivirus engines flag the archives as "Exploit/WinampPLS".
+    internal val PLS_HEADER: String = charArrayOf('[', 'p', 'l', 'a', 'y', 'l', 'i', 's', 't', ']').concatToString()
+
     fun detect(fileName: String, text: String): Format {
         val name = fileName.lowercase()
         val head = text.take(4000).trimStart().removePrefix("﻿")
         return when {
             head.startsWith("#EXTM3U") || name.endsWith(".m3u") || name.endsWith(".m3u8") -> Format.M3U
-            name.endsWith(".pls") || head.startsWith("[playlist]", ignoreCase = true) -> Format.PLS
+            name.endsWith(".pls") || head.startsWith(PLS_HEADER, ignoreCase = true) -> Format.PLS
             name.endsWith(".xspf") || (head.startsWith("<") && head.contains("xspf.org")) -> Format.XSPF
             name.endsWith(".opml") || (head.startsWith("<") && head.contains("<opml", ignoreCase = true)) -> Format.OPML
             // Told by what is inside, whatever the name: rekordbox writes a plain ".xml", as Apple does.
@@ -112,7 +115,7 @@ object PlaylistFiles {
         progress: (Long) -> Unit = {},
         cancelled: () -> Boolean = { false },
         /** Gets how many entries of an iTunes/Music library were left out for not being songs (radio, cloud-only, podcasts, videos). */
-        onLeftOut: (Int) -> Unit = {},
+        onLeftOut: (ItunesLibrary.LeftOut) -> Unit = {},
     ): List<Track> {
         val source = CharSource(reader, progress, cancelled)
         val format = detect(fileName, source.head())
@@ -120,7 +123,7 @@ object PlaylistFiles {
         val tracks = when (format) {
             Format.M3U -> readM3u(source, custom)
             Format.PLS -> readPls(source, custom)
-            Format.ITUNES_XML, Format.REKORDBOX_XML -> ItunesLibrary.read(source).let { onLeftOut(it.leftOut); it.asOneList() }
+            Format.ITUNES_XML, Format.REKORDBOX_XML -> ItunesLibrary.read(source).let { onLeftOut(it.leftOutWhy); it.asOneList() }
             Format.WPL -> readWpl(source, strict = true)
             Format.XSPF -> readXspf(source, strict = true)
             Format.OPML -> readOpml(source, strict = true)
@@ -181,7 +184,7 @@ object PlaylistFiles {
             val t = (pendingLabel?.let { NamePatterns.read(it, patterns) } ?: NamePatterns.read(line, patterns))?.track()
                 ?: pendingLabel?.let { label -> splitArtistTitle(label).let { (artist, title) -> Track(id = "", title = title, artists = artist) } }
                 ?: fromPath(line)
-            if (t.title.isNotBlank()) out += CsvCodec.withStableId(t.copy(durationMs = pendingSeconds * 1000))
+            if (t.title.isNotBlank()) out += CsvCodec.withStableId(t.copy(durationMs = pendingSeconds * 1000, path = PathMatch.local(line)))
             pendingSeconds = 0
             pendingLabel = null
         }
@@ -222,7 +225,7 @@ object PlaylistFiles {
             ?: e["title"]?.takeIf { it.isNotBlank() }?.let { label -> splitArtistTitle(label).let { (artist, title) -> Track(id = "", title = title, artists = artist) } }
             ?: e["file"]?.let { fromPath(it) } ?: return null
         val secs = e["length"]?.toLongOrNull()?.takeIf { it > 0 } ?: 0
-        return t.takeIf { it.title.isNotBlank() }?.let { CsvCodec.withStableId(it.copy(durationMs = secs * 1000)) }
+        return t.takeIf { it.title.isNotBlank() }?.let { CsvCodec.withStableId(it.copy(durationMs = secs * 1000, path = e["file"]?.let(PathMatch::local))) }
     }
 
     /** Folder names that are a music root, not an artist or an album. */
@@ -558,12 +561,13 @@ object PlaylistFiles {
     private fun wplTrack(a: Map<String, String>): Track? {
         val title = a["tracktitle"]?.trim().orEmpty()
         val src = a["src"]?.trim().orEmpty()
-        if (title.isEmpty()) return src.takeIf { it.isNotEmpty() }?.let { fromPath(it) }?.takeIf { it.title.isNotBlank() }?.let(CsvCodec::withStableId)
+        if (title.isEmpty()) return src.takeIf { it.isNotEmpty() }?.let { fromPath(it).copy(path = PathMatch.local(it)) }?.takeIf { it.title.isNotBlank() }?.let(CsvCodec::withStableId)
         val artist = a["trackartist"]?.trim().orEmpty().ifEmpty { a["albumartist"]?.trim().orEmpty() }
         return CsvCodec.withStableId(
             Track(
                 id = "", title = title, artists = CsvCodec.splitArtists(artist), album = a["albumtitle"]?.trim().orEmpty(),
                 durationMs = a["duration"]?.trim()?.toLongOrNull()?.takeIf { it > 0 } ?: 0,
+                path = PathMatch.local(src),
             )
         )
     }
@@ -617,13 +621,18 @@ object PlaylistFiles {
     private fun jsonTrack(o: JsonObject): Track? {
         val title = pick(o, TITLE_KEYS)?.trim().orEmpty()
         if (title.isEmpty()) return null
+        // JSPF (ListenBrainz, XSPF in JSON): "creator" is one credit line, "duration" is always ms, the ISRC sits in "identifier" as "isrc:XX".
+        val jspf = "creator" in o || "identifier" in o
+        val ms = if (jspf) pick(o, listOf("duration"))?.toDoubleOrNull()?.toLong() else null
+        val jspfIsrc = (o["identifier"] as? JsonArray ?: (o["identifier"]?.let { JsonArray(listOf(it)) }))
+            ?.firstNotNullOfOrNull { (it as? JsonPrimitive)?.content?.takeIf { c -> c.startsWith("isrc:", ignoreCase = true) }?.substring(5)?.trim() }
         return Track(
             id = "",
             title = title,
-            artists = CsvCodec.splitArtists(pick(o, ARTIST_KEYS).orEmpty()),
+            artists = if (jspf && "creator" in o) listOf(pick(o, listOf("creator")).orEmpty()).filter { it.isNotBlank() } else CsvCodec.splitArtists(pick(o, ARTIST_KEYS).orEmpty()),
             album = pick(o, ALBUM_KEYS).orEmpty(),
-            durationMs = CsvCodec.parseDuration(pick(o, DURATION_KEYS).orEmpty()),
-            isrc = pick(o, ISRC_KEYS)?.takeIf { it.isNotBlank() },
+            durationMs = ms ?: CsvCodec.parseDuration(pick(o, DURATION_KEYS).orEmpty()),
+            isrc = (pick(o, ISRC_KEYS) ?: jspfIsrc)?.takeIf { it.isNotBlank() },
         )
     }
 

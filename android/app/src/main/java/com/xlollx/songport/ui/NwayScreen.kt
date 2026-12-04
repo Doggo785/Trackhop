@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -260,6 +261,11 @@ internal fun NwayAddDialog(
             }.getOrDefault(emptyList())
         }
     }
+    // Read here, not only inside the dialog: the dialog's window is a composition of its own, made a
+    // moment later. Were [lists] read there alone, a load finishing while that window composes for the
+    // first time (the UI tests resume this effect on the IO thread) would never reach it: Compose drops
+    // a change to a state no composition has read yet. Read here, the change recomposes this dialog.
+    val loaded = lists
     // Liked songs where the service does not list every like: shown, not offered as the source, and said why.
     val notHere = if (pick == NwayPick.SOURCE && service != null && !com.xlollx.songport.shared.NwayEdit.canBeSource(service.id, MusicProvider.LIKED_ID))
         mapOf(MusicProvider.LIKED_ID to stringResource(R.string.nway_liked_target_only, service.label(ctx.env))) else emptyMap()
@@ -278,7 +284,7 @@ internal fun NwayAddDialog(
                 if (services.isEmpty()) Text(stringResource(R.string.shared_no_services), color = MaterialTheme.colorScheme.error)
                 ServiceDropdown(services, service) { if (it != serviceId) { serviceId = it; playlistId = null; playlistName = ""; makeNew = false; fit(null) } }
                 if (service != null) PlaylistDropdown(
-                    lists, playlistId?.let { Playlist(it, playlistName, playlistCount) }, makeNew, allowNew && service.canCreatePlaylists,
+                    loaded, playlistId?.let { Playlist(it, playlistName, playlistCount) }, makeNew, allowNew && service.canCreatePlaylists,
                     // A new, empty playlist has nothing to give the others: it follows unless told otherwise.
                     onNew = { makeNew = true; playlistId = null; playlistName = ""; main = false; fit(null) },
                     provider = service.id,
@@ -346,9 +352,9 @@ fun NwayCreateScreen(onClose: () -> Unit, onDone: () -> Unit) {
         members.none { it.main } -> stringResource(R.string.nway_need_main)
         else -> null
     }
-    Scaffold(
+    ThemedScaffold(
         topBar = {
-            TopAppBar(
+            ThemedTopAppBar(
                 title = { Text(stringResource(R.string.nway_title)) },
                 navigationIcon = { IconButton(onClick = close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
             )
@@ -362,10 +368,10 @@ fun NwayCreateScreen(onClose: () -> Unit, onDone: () -> Unit) {
             }
         },
     ) { padding ->
-        Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
             OutlinedTextField(
                 name, { name = it.take(Invite.MAX_NAME) }, label = { Text(stringResource(R.string.nway_name)) }, singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                modifier = Modifier.fillMaxWidth(),
             )
             PrefSection(stringResource(R.string.nway_members), accent = JobColor.BLUE) {
                 members.forEachIndexed { i, m ->
@@ -477,9 +483,9 @@ private fun GroupScheduleDialog(timing: SyncJob, onDismiss: () -> Unit, onSave: 
     val leave = rememberDiscardGuard(changed, onClose = onDismiss)
     Dialog(onDismissRequest = leave, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize()) {
-            Scaffold(
+            ThemedScaffold(
                 topBar = {
-                    TopAppBar(
+                    ThemedTopAppBar(
                         title = { Text(stringResource(R.string.editor_schedule)) },
                         navigationIcon = { IconButton(onClick = leave) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
                     )
@@ -631,7 +637,7 @@ internal fun nwayMemberLabel(ctx: android.content.Context, provider: String, pla
     val p = Providers.byId(provider)
     val service = p?.label(ctx.env) ?: provider
     if (!com.xlollx.songport.shared.NwayEdit.isLiked(playlistId)) return service
-    return service + " · \u2665 " + ctx.getString(if (p?.serviceId == com.xlollx.songport.providers.LastFmProvider.SERVICE) R.string.lastfm_loved else R.string.liked_songs)
+    return service + " · \u2665 " + ctx.getString(if (p?.serviceId in com.xlollx.songport.providers.AudioscrobblerProvider.SERVICES) R.string.lastfm_loved else R.string.liked_songs)
 }
 
 @Composable
@@ -658,8 +664,11 @@ internal fun groupStatusText(g: NwayStatus.Group): String {
         CardStatus.TO_CHECK -> toCheckText(g.count)
         else -> stringResource(R.string.pill_ok)
     }
-    // Songs not found are counted over all the services: the count says more than one name.
-    val named = g.provider?.takeIf { g.status != CardStatus.NOT_FOUND }
+    // Up to date but for a target's songs not found: "Updated · 1 not found (Amazon Music)", the targets named.
+    if (g.updatedButNotFound) return stringResource(R.string.pill_ok) + " · " + androidx.compose.ui.res.pluralStringResource(R.plurals.group_not_found_count, g.count, g.count) +
+        " (" + g.about.map { it.provider }.distinct().map { nwayService(it) }.joinToString(", ") + ")"
+    // The one service the state is about is named ("2 not found · Amazon"); several are not.
+    val named = g.provider
     return if (named != null) text + " · " + nwayService(named) else text
 }
 
@@ -739,9 +748,9 @@ fun NwayGroupScreen(
         }
         emptyList()
     }
-    Scaffold(
+    ThemedScaffold(
         topBar = {
-            TopAppBar(
+            ThemedTopAppBar(
                 title = { MultiBetaTitle(group.name) },
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.nav_back)) } },
                 // Not while it runs: its syncs are at work.
@@ -749,12 +758,18 @@ fun NwayGroupScreen(
             )
         },
     ) { padding ->
-        Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Button(onClick = { NwayUi.run(ctx, group) }, enabled = !busy, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 48.dp)) {
+        // The same margins and gaps as Settings, Tools and Backup: 16dp at the sides, the sections 24dp apart.
+        Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+            // The style's main action (Satin's label, Vinyl's black and gold) while it can be pressed.
+            Button(
+                onClick = { NwayUi.run(ctx, group) }, enabled = !busy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).then(if (!busy) Modifier.themeAction(ButtonDefaults.shape) else Modifier),
+                colors = if (!busy) themedButtonColors() else ButtonDefaults.buttonColors(),
+            ) {
                 Icon(Icons.Filled.Sync, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
                 Text(stringResource(if (busy) R.string.running else R.string.shared_sync_now))
             }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 16.dp)) }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
             if (run != null && run.place > 0) Text(
                 stringResource(R.string.nway_run_services, run.place, run.total), style = MaterialTheme.typography.titleSmall,
                 modifier = Modifier.padding(horizontal = 16.dp).testTag(GROUP_RUN_HEAD_TAG),
@@ -774,6 +789,7 @@ fun NwayGroupScreen(
                 val held = listOfNotNull(m.down.takeIf { (down?.heldBack ?: 0) > 0 }, m.up?.takeIf { (up?.heldBack ?: 0) > 0 }).firstOrNull()
                 // Songs not found or matches to check: the run that left them is where they are reviewed, as from a card.
                 val review = st.report?.takeIf { st.status == CardStatus.NOT_FOUND || st.status == CardStatus.TO_CHECK }
+                    ?: st.notFoundReport
                     ?: down?.takeIf { it.unmatchedTracks.isNotEmpty() || it.reviewTracks.isNotEmpty() }
                 val state = when (st.status) {
                     // No internet is not a failure of the service: said as on a card.
@@ -786,7 +802,7 @@ fun NwayGroupScreen(
                     CardStatus.TO_CHECK -> toCheckText(st.count)
                     CardStatus.NEVER -> stringResource(R.string.last_run_never)
                     else -> stringResource(R.string.pill_ok)
-                }
+                } + (if (st.notFound > 0 && st.status in setOf(CardStatus.OK, CardStatus.TO_CHECK, CardStatus.EMPTY_SOURCE)) " · " + stringResource(R.string.pill_not_found, st.notFound) else "")
                 // As the editor says it: the source is the source; a target is an exact copy, keeps its additions, or is two-way.
                 val role = if (m.down.id == source?.down?.id) null else modeLabel(com.xlollx.songport.shared.NwayEdit.modeOf(m))
                 val lastMain = m.main && members.count { it.main } == 1

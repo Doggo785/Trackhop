@@ -5,6 +5,7 @@ import com.xlollx.songport.data.Tokens
 import com.xlollx.songport.model.Playlist
 import com.xlollx.songport.model.ProviderException
 import com.xlollx.songport.model.Track
+import com.xlollx.songport.net.CoverAuth
 import com.xlollx.songport.net.Http
 import com.xlollx.songport.net.arr
 import com.xlollx.songport.net.bool
@@ -42,6 +43,7 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
     override val supportsAlbums = true
     override val supportsArtists = true
     override val matchesByMbid = true
+    override val matchesByPath = true
     override val loginForm = LoginForm(needsUrl = true, needsUser = true, needsSecret = true, hintName = "login_hint_subsonic", offersApiKey = true)
 
     override suspend fun login(ctx: Env, url: String, user: String, secret: String) {
@@ -50,7 +52,7 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
         // The version this server speaks, when it refuses ours: every later call is made with it.
         // Its kind too ("navidrome", ...), which says whether it has a web search to open.
         try {
-            call(ctx, "ping", emptyList(), t, onType = { ty -> t = t.copy(extra = t.extra + (TYPE to ty)) }) { v -> t = t.copy(extra = t.extra + ("v" to v)) }
+            call(ctx, "ping", emptyList(), t, onType = { ty -> t = t.copy(extra = t.extra + (TYPE to ty)) }, onVersion = { v -> t = t.copy(extra = t.extra + ("v" to v)) }, signingIn = true)
         } catch (e: ProviderException) {
             // 41 (token sign-in not supported, LDAP users) or 42 (mechanism not supported): a server that
             // takes no password from apps. When it offers keys, the user is pointed there.
@@ -60,7 +62,7 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
             if (e.code == 41 || e.code == 42) {
                 if (!legacyAllowed(base)) throw ProviderException(ctx.text("subsonic_legacy_needs_https"), code = e.code)
                 t = t.copy(extra = t.extra + (AUTH to AUTH_LEGACY))
-                call(ctx, "ping", emptyList(), t, onType = { ty -> t = t.copy(extra = t.extra + (TYPE to ty)) }) { v -> t = t.copy(extra = t.extra + ("v" to v)) }
+                call(ctx, "ping", emptyList(), t, onType = { ty -> t = t.copy(extra = t.extra + (TYPE to ty)) }, onVersion = { v -> t = t.copy(extra = t.extra + ("v" to v)) }, signingIn = true)
                 save(ctx, t)
                 return
             }
@@ -83,7 +85,7 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
         if (APIKEY_EXTENSION !in extensions(base)) throw ProviderException(ctx.text("subsonic_apikey_unsupported"))
         var t = Tokens(accessToken = key, extra = mapOf("url" to base, AUTH to AUTH_APIKEY))
         val info = try {
-            call(ctx, "tokenInfo", emptyList(), t, onType = { ty -> t = t.copy(extra = t.extra + (TYPE to ty)) }) { v -> t = t.copy(extra = t.extra + ("v" to v)) }
+            call(ctx, "tokenInfo", emptyList(), t, onType = { ty -> t = t.copy(extra = t.extra + (TYPE to ty)) }, onVersion = { v -> t = t.copy(extra = t.extra + ("v" to v)) }, signingIn = true)
         } catch (e: ProviderException) {
             if (e.code == ERROR_INVALID_KEY) throw ProviderException(ctx.text("subsonic_apikey_invalid"), code = e.code)
             throw e
@@ -103,29 +105,60 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
     private fun md5(s: String): String =
         MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
+    /**
+     * The sign-in parameters of one request, a new salt each time. An API key goes alone: with it,
+     * u, t and s are an error (43, conflicting mechanisms).
+     */
+    private fun auth(t: Tokens): List<Pair<String, String>> = when (t.extra[AUTH]) {
+        AUTH_APIKEY -> listOf("apiKey" to t.accessToken)
+        // A server that refuses the salted token (Nextcloud Music): the password itself, hex-encoded
+        // as the Subsonic API's older sign-in has it. Only where [legacyAllowed] (HTTPS or the home network).
+        AUTH_LEGACY -> listOf("u" to t.userName, "p" to legacyPassword(t.accessToken))
+        else -> {
+            val salt = ByteArray(8).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            listOf("u" to t.userName, "t" to md5(t.accessToken + salt), "s" to salt)
+        }
+    }
+
+    /**
+     * Where this server's pictures are read, with their sign-in registered ([CoverAuth]): `getCoverArt`
+     * takes the same parameters as every call, added only as the picture is read, so the address a
+     * playlist carries has none of them.
+     */
+    private fun coverBase(ctx: Env): String {
+        val t = creds(ctx)
+        val base = t.extra["url"] ?: ""
+        val version = t.extra["v"] ?: API_VERSION
+        CoverAuth.register(base) { url, _ ->
+            url.newBuilder().apply { (auth(t) + listOf("v" to version, "c" to "Songport")).forEach { (k, v) -> setQueryParameter(k, v) } }.build()
+        }
+        return base
+    }
+
+    /** A playlist's picture: `getCoverArt` with the id the listing names (`coverArt`), null without one. */
+    internal fun coverUrl(base: String, p: JsonElement?): String? =
+        p["coverArt"].str?.takeIf { it.isNotBlank() }?.let { "$base/rest/getCoverArt?id=${Http.enc(it)}&size=600" }
+
     /** Chiamata REST Subsonic; i parametri ripetibili (songIdToAdd…) passano come lista di coppie. */
-    private suspend fun call(
+    protected suspend fun call(
         ctx: Env, method: String, params: List<Pair<String, String>>, t: Tokens = creds(ctx),
         // Connections made before 1.3.2 never stored the server's kind: the first answer records it.
         onType: (String) -> Unit = { ty -> ctx.tokens.get(id)?.let { cur -> save(ctx, cur.copy(extra = cur.extra + (TYPE to ty))) } },
         onVersion: (String) -> Unit = { v -> save(ctx, t.copy(extra = t.extra + ("v" to v))) },
+        // A sign-in being made: a refusal is a wrong password, not a session gone.
+        signingIn: Boolean = false,
     ): JsonElement {
         var version = t.extra["v"] ?: API_VERSION
         while (true) {
-            val salt = ByteArray(8).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
             // "c" stays "Songport" after the rename to Trackhop: Navidrome and others register a player
             // per client name, with the admin's settings (transcoding, ...) attached to it.
-            // An API key goes alone: with it, u, t and s are an error (43, conflicting mechanisms).
-            val auth = when (t.extra[AUTH]) {
-                AUTH_APIKEY -> listOf("apiKey" to t.accessToken)
-                // A server that refuses the salted token (Nextcloud Music): the password itself, hex-encoded
-                // as the Subsonic API's older sign-in has it. Only where [legacyAllowed] (HTTPS or the home network).
-                AUTH_LEGACY -> listOf("u" to t.userName, "p" to legacyPassword(t.accessToken))
-                else -> listOf("u" to t.userName, "t" to md5(t.accessToken + salt), "s" to salt)
-            }
-            val common = auth + listOf("v" to version, "c" to "Songport", "f" to "json")
+            val common = auth(t) + listOf("v" to version, "c" to "Songport", "f" to "json")
             val query = (common + params).joinToString("&") { (k, v) -> "${Http.enc(k)}=${Http.enc(v)}" }
-            val resp = Http.send("GET", "${t.extra["url"]}/rest/$method?$query", mapOf("Accept" to "application/json"))
+            // Every call goes as GET, writes too: a write ([WRITES]) that got a 502/503/504 may have been
+            // applied behind the proxy, and sent again it adds the songs twice, removes other songs (the
+            // same positions) or makes a second playlist. Only reads are tried again on those.
+            val resp = Http.send("GET", "${t.extra["url"]}/rest/$method?$query", mapOf("Accept" to "application/json"), retryServerErrors = method !in WRITES)
+            if (resp.code == 401 && !signingIn) throw sessionRefused(displayName)
             if (!resp.ok) throw ProviderException("$displayName: HTTP ${resp.code}")
             val r = parseJson(resp.body)["subsonic-response"] ?: throw ProviderException("$displayName: unexpected response")
             if (r["status"].str == "ok") {
@@ -138,9 +171,16 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
             val older = olderVersion(r, version)
             if (older != null) { version = older; onVersion(older); continue }
             if (isAmpacheWrongPassword(r)) throw ProviderException(ctx.text("error_ampache_subsonic_password"))
+            // 40 (wrong user or password) or 44 (invalid API key) on a call of a signed-in account:
+            // the password was changed, the key or the user removed. A new sign-in is needed.
+            val code = r["error"]["code"].int
+            if (!signingIn && (code == ERROR_WRONG_CREDENTIALS || code == ERROR_INVALID_KEY)) throw sessionRefused(displayName)
             throw ProviderException("$displayName: ${r["error"]["message"].str ?: "error ${r["error"]["code"].int}"}", code = r["error"]["code"].int ?: 0)
         }
     }
+
+    /** Its session renewed the way "Reconnect" and the keep-alive ask: one signed-in call, a refusal being a session gone. */
+    override suspend fun keepAlive(ctx: Env): KeepAlive = KeepAlive.probe(ctx, this) { call(ctx, "ping", emptyList()) }
 
     internal fun toTrack(s: JsonElement?, index: Int? = null): Track? {
         val id = s["id"].str ?: return null
@@ -160,6 +200,9 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
             // The user's own stars (1..5), where the server lists them; absent = not rated.
             rating = (s["userRating"].int ?: 0).coerceIn(0, 5),
             albumId = s["albumId"].str,
+            // The file's path: the real one, or on Navidrome without "Report real path" one made of the
+            // tags ("[Unknown Artist]/[Unknown Album]/file name.mp3" for an untagged file).
+            path = s["path"].str?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -172,9 +215,12 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
 
     override suspend fun playlists(ctx: Env): List<Playlist> {
         val me = creds(ctx).userName
-        return call(ctx, "getPlaylists", emptyList())["playlists"]["playlist"].arr.mapNotNull { p ->
+        val listed = call(ctx, "getPlaylists", emptyList())["playlists"]["playlist"].arr
+        val base = coverBase(ctx)
+        return listed.mapNotNull { p ->
             // A key whose account the server did not name: every listed playlist counts as the user's.
-            Playlist(p["id"].str ?: return@mapNotNull null, p["name"].str ?: "", p["songCount"].int ?: -1, ownedByMe = me.isBlank() || (p["owner"].str ?: me) == me, isPublic = p["public"].bool)
+            Playlist(p["id"].str ?: return@mapNotNull null, p["name"].str ?: "", p["songCount"].int ?: -1, ownedByMe = me.isBlank() || (p["owner"].str ?: me) == me,
+                imageUrl = coverUrl(base, p), isPublic = p["public"].bool)
         }
     }
 
@@ -406,14 +452,18 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
             tracks.chunked(50).forEach { chunk -> call(ctx, "unstar", chunk.map { "artistId" to it.id }) }
             return
         }
-        // Rimozione per posizione: gli indici sono quelli letti da getPlaylist, tutti in una chiamata.
-        val indexes = tracks.mapNotNull { it.itemId }
+        // Rimozione per posizione, tutti in una chiamata: the playlist is read again first, and each song
+        // is taken where it is now (EntryPositions), not where the run read it long ago.
+        if (tracks.none { it.itemId != null }) return
+        val indexes = EntryPositions.now(EntryPositions.ids(tracks(ctx, playlistId)), tracks)
         if (indexes.isEmpty()) return
-        call(ctx, "updatePlaylist", listOf("playlistId" to playlistId) + indexes.map { "songIndexToRemove" to removalIndex(it) })
+        call(ctx, "updatePlaylist", listOf("playlistId" to playlistId) + indexes.map { "songIndexToRemove" to removalIndex(it.toString()) })
     }
 
     companion object {
         const val SERVICE = "subsonic"
+        /** Calls that change something and must not go twice (star, unstar and setRating land the same way twice). */
+        internal val WRITES = setOf("createPlaylist", "updatePlaylist", "deletePlaylist", "scrobble", "savePlayQueue", "createShare", "updateShare", "deleteShare")
         const val API_VERSION = "1.16.1"
         /** Where the server's kind is kept in the account's extras, as its answers give it ("navidrome"). */
         internal const val TYPE = "type"
@@ -444,6 +494,7 @@ open class SubsonicProvider(override val slot: String = "") : CredentialsProvide
         internal const val LYRICS_EXTENSION = "songLyrics"
         /** OpenSubsonic error 44: the API key is not valid. */
         private const val ERROR_INVALID_KEY = 44
+        private const val ERROR_WRONG_CREDENTIALS = 40
         /** Subsonic error 70: the requested data was not found (a song id the server no longer has). */
         internal const val ERROR_NOT_FOUND = 70
         /** The songs `createPlaylist` takes at once when a playlist is written anew; the rest are added after. */

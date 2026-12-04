@@ -20,7 +20,7 @@ import javax.swing.JOptionPane
 import kotlin.system.exitProcess
 
 /**
- * Trackhop Desktop (beta): the server's engine and pages as an app on the user's own computer
+ * Trackhop Desktop: the server's engine and pages as an app on the user's own computer
  * (Windows, Linux), packaged with its own Java runtime (.github/workflows/desktop.yml). No Docker,
  * no password: it listens on 127.0.0.1 only. An icon in the system tray opens the pages, starts it
  * with the computer, or quits; where there is no tray (GNOME without an extension) the browser
@@ -82,6 +82,52 @@ object DesktopApp {
         client.send(req, HttpResponse.BodyHandlers.discarding()).statusCode() in 200..399
     }.getOrDefault(false)
 
+    /** Waits up to [ms] for a Trackhop to answer on [baseUrl] (another start of it, still starting). */
+    fun waitUntilRunning(baseUrl: String, ms: Long): Boolean {
+        val until = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < until) {
+            if (isRunning(baseUrl)) return true
+            Thread.sleep(500)
+        }
+        return false
+    }
+
+    private val held = java.util.Collections.synchronizedList(ArrayList<java.nio.channels.FileLock>())
+
+    /**
+     * Takes the data folder for this process (`trackhop.lock` in it, released by the system when the
+     * process ends, even by a crash): false when another start holds it, such as the start with the
+     * computer while the person clicks the icon. Before anything reads the folder, so the second one
+     * never marks the first one's runs as cut short. A folder where no lock can be made (read-only,
+     * a file system without locks): true, and the start goes on as before.
+     */
+    fun lockDataDir(dir: File): Boolean {
+        val channel = runCatching {
+            dir.mkdirs()
+            java.nio.channels.FileChannel.open(File(dir, "trackhop.lock").toPath(), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)
+        }.getOrElse { return true }
+        val lock = try {
+            channel.tryLock()
+        } catch (e: java.nio.channels.OverlappingFileLockException) {
+            null
+        } catch (e: java.io.IOException) {
+            runCatching { channel.close() }
+            return true
+        }
+        if (lock == null) { runCatching { channel.close() }; return false }
+        held += lock
+        return true
+    }
+
+    /**
+     * GNOME (Ubuntu's desktop), or any Wayland session: SWT finds a tray there, but without an
+     * extension GNOME shows no icon, and a hidden window could not be brought back. Closing the window
+     * then minimises it instead of hiding it.
+     */
+    fun trayMayBeInvisible(env: Map<String, String> = System.getenv(), os: String = System.getProperty("os.name")): Boolean =
+        os.startsWith("Linux", ignoreCase = true) &&
+            (env["XDG_SESSION_TYPE"].equals("wayland", ignoreCase = true) || env["XDG_CURRENT_DESKTOP"].orEmpty().contains("GNOME", ignoreCase = true))
+
     fun error(message: String) {
         Log.add("desktop", message)
         if (!GraphicsEnvironment.isHeadless()) runCatching { JOptionPane.showMessageDialog(null, message, "Trackhop", JOptionPane.ERROR_MESSAGE) }
@@ -130,6 +176,67 @@ object Autostart {
     }.getOrDefault(-1)
 }
 
+/**
+ * The command line on Windows' PATH (the tray's "Use trackhop-cli in terminals"): the launcher's
+ * folder in the user's own PATH (`HKCU\Environment`, no administrator), so `trackhop-cli` works in a
+ * new terminal. For the .msi and the .zip; Scoop and Chocolatey have their own `trackhop`, and the
+ * Store's package has its alias, so none of those offer it.
+ */
+object CommandLinePath {
+    private const val KEY = "HKCU\\Environment"
+    private val launcher: String? get() = System.getProperty("jpackage.app-path")?.takeIf { File(it).exists() }
+    private val windows get() = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+    private val dir: String? get() = launcher?.let { File(it).parent }
+
+    val available: Boolean get() = launcher.let { it != null && !Autostart.storePackage(it) && !managed(it) } && windows
+
+    /** Under Scoop's or Chocolatey's folders: their own shim does it. */
+    internal fun managed(path: String): Boolean = path.replace('/', '\\').let { it.contains("\\scoop\\", true) || it.contains("\\chocolatey\\", true) }
+
+    /** The value of `reg query … /v Path`'s output ("    Path    REG_EXPAND_SZ    C:\a;C:\b"), or "". */
+    internal fun parse(output: String): String =
+        Regex("""^\s*Path\s+REG_(?:EXPAND_)?SZ\s*(.*?)\s*$""", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)).find(output)?.groupValues?.get(1).orEmpty()
+
+    internal fun contains(path: String, dir: String): Boolean = path.split(';').any { it.trim().trimEnd('\\').equals(dir.trimEnd('\\'), ignoreCase = true) }
+
+    /** [path] with [dir] added (once, at the end) or taken out. */
+    internal fun with(path: String, dir: String, on: Boolean): String {
+        val rest = path.split(';').filter { it.isNotBlank() && !it.trim().trimEnd('\\').equals(dir.trimEnd('\\'), ignoreCase = true) }
+        return (if (on) rest + dir else rest).joinToString(";")
+    }
+
+    /**
+     * The user's PATH from `reg query`'s [output] and [exit] code, or null when it was not read whole:
+     * an error, no Path line, or a character that did not survive the reading (U+FFFD). Written back
+     * from a bad reading, the PATH of a user named "Jérôme" lost its accented folders, or was replaced
+     * by Trackhop's folder alone.
+     */
+    internal fun readable(output: String, exit: Int): String? {
+        if (exit != 0 || '\uFFFD' in output) return null
+        if (!Regex("""^\s*Path\s+REG_(?:EXPAND_)?SZ""", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)).containsMatchIn(output)) return null
+        return parse(output)
+    }
+
+    /** Read in UTF-8 (`chcp 65001` first): reg's own output follows the console's code page, not Java's. */
+    private fun current(): String? {
+        val p = runCatching { ProcessBuilder("cmd", "/c", "chcp 65001 >nul & reg query $KEY /v Path").redirectErrorStream(true).start() }.getOrNull() ?: return null
+        val out = String(p.inputStream.readBytes(), Charsets.UTF_8)
+        return readable(out, p.waitFor())
+    }
+
+    fun enabled(): Boolean = dir?.let { d -> current()?.let { contains(it, d) } } ?: false
+
+    fun set(on: Boolean) {
+        val d = dir ?: return
+        val now = current() ?: return Log.add("desktop", "your PATH could not be read whole: left as it is (add ${d} to it by hand)")
+        val updated = with(now, d, on)
+        runCatching {
+            ProcessBuilder("reg", "add", KEY, "/v", "Path", "/t", "REG_EXPAND_SZ", "/d", updated, "/f")
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor()
+        }
+    }
+}
+
 fun main(args: Array<String>) {
     val background = "--background" in args
     val config = DesktopApp.config(System.getenv())
@@ -138,6 +245,16 @@ fun main(args: Array<String>) {
         if (!background && !DesktopApp.askToShow(config.baseUrl)) DesktopApp.openBrowser(config.baseUrl)
         return
     }
+    // Another start of Trackhop is under way (the start with the computer and a click at once): it
+    // answers in a moment; this one only shows it.
+    if (!DesktopApp.lockDataDir(config.dataDir)) {
+        if (DesktopApp.waitUntilRunning(config.baseUrl, 60_000)) {
+            if (!background && !DesktopApp.askToShow(config.baseUrl)) DesktopApp.openBrowser(config.baseUrl)
+            return
+        }
+        DesktopApp.error("Trackhop is already starting, or another Trackhop uses ${config.dataDir}. Wait a moment and open it again.")
+        exitProcess(1)
+    }
     var tray: TrayIcon? = null
     var window: DesktopWindow? = null
     val quit = {
@@ -145,7 +262,8 @@ fun main(args: Array<String>) {
         tray?.let { t -> runCatching { SystemTray.getSystemTray().remove(t) } }
         exitProcess(0)
     }
-    val show = { window?.showLater() ?: DesktopApp.openBrowser(config.baseUrl) }
+    // Opened by this Trackhop: through /unlock, as the owner's browser (LocalOwner).
+    val show = { window?.showLater() ?: DesktopApp.openBrowser(LocalOwner.openUrl(config.baseUrl)) }
     // The Microsoft Store's package offers only the official connections, as the app's Play build does.
     val store = Autostart.storePackage(System.getProperty("jpackage.app-path").orEmpty())
     Updates.configure(
@@ -156,6 +274,11 @@ fun main(args: Array<String>) {
     try {
         app.web.start(config.port, loopbackOnly = true)
     } catch (e: BindException) {
+        // A Trackhop that answers there after all (one with another data folder): show it, no error.
+        if (DesktopApp.isRunning(config.baseUrl)) {
+            if (!background && !DesktopApp.askToShow(config.baseUrl)) DesktopApp.openBrowser(config.baseUrl)
+            exitProcess(0)
+        }
         DesktopApp.error("Trackhop could not start: port ${config.port} is used by another program. Close it, or set SONGPORT_PORT to another port.")
         exitProcess(1)
     }
@@ -166,13 +289,13 @@ fun main(args: Array<String>) {
         if (w != null) {
             window = w
             val hasTray = w.installTray()
-            if ((!background || !hasTray) && !w.show()) DesktopApp.openBrowser(config.baseUrl)
+            if ((!background || !hasTray) && !w.show()) DesktopApp.openBrowser(LocalOwner.openUrl(config.baseUrl))
             w.run()
             return
         }
     }
     tray = installTray(config.baseUrl, quit)
-    if (!background || tray == null) DesktopApp.openBrowser(config.baseUrl)
+    if (!background || tray == null) DesktopApp.openBrowser(LocalOwner.openUrl(config.baseUrl))
 }
 
 /** The tray icon and its menu, or null where the desktop has no tray. */
@@ -181,17 +304,22 @@ private fun installTray(url: String, quit: () -> Unit): TrayIcon? {
     return runCatching {
         val image = DesktopApp::class.java.getResourceAsStream("/desktop/tray.png")!!.use { ImageIO.read(it) }
         val menu = PopupMenu()
-        menu.add(MenuItem("Open Trackhop").apply { addActionListener { DesktopApp.openBrowser(url) } })
+        menu.add(MenuItem("Open Trackhop").apply { addActionListener { DesktopApp.openBrowser(LocalOwner.openUrl(url)) } })
         if (Autostart.available) {
             menu.add(CheckboxMenuItem("Start with the computer", Autostart.enabled()).apply {
                 addItemListener { Autostart.set(state) }
+            })
+        }
+        if (CommandLinePath.available) {
+            menu.add(CheckboxMenuItem("Use trackhop-cli in terminals", CommandLinePath.enabled()).apply {
+                addItemListener { CommandLinePath.set(state) }
             })
         }
         menu.addSeparator()
         menu.add(MenuItem("Quit Trackhop").apply { addActionListener { quit() } })
         TrayIcon(image, "Trackhop", menu).apply {
             isImageAutoSize = true
-            addActionListener { DesktopApp.openBrowser(url) }
+            addActionListener { DesktopApp.openBrowser(LocalOwner.openUrl(url)) }
             SystemTray.getSystemTray().add(this)
         }
     }.onFailure { Log.add("desktop", "no tray icon: ${it.message}") }.getOrNull()

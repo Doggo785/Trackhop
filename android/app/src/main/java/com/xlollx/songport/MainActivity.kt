@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.VerticalDivider
+import com.xlollx.songport.automation.Automation
 import com.xlollx.songport.ui.FitDialog
 import com.xlollx.songport.ui.LocalWindowLayout
 import com.xlollx.songport.ui.ProviderSaver
@@ -109,6 +110,7 @@ import com.xlollx.songport.ui.tourTarget
 import com.xlollx.songport.ui.AddTrackDialog
 import com.xlollx.songport.ui.AppTopBar
 import com.xlollx.songport.ui.pageBackdrop
+import com.xlollx.songport.ui.themePage
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import com.xlollx.songport.ui.AppTheme
@@ -158,13 +160,20 @@ class MainActivity : ComponentActivity() {
     private val sharedText = MutableStateFlow<String?>(null)
     /** Scorciatoia "Nuova sync" dall'icona: apre subito l'editor. */
     private val newSyncRequests = MutableStateFlow(false)
+    /** A run that came without our shortcut's token and with automation off ([Command]): asked with a tap first. */
+    private val confirmRequests = MutableStateFlow<String?>(null)
+    /** A run of our own shortcut that came while the app was locked: it starts once unlocked, not behind the lock. */
+    private var afterUnlock: String? = null
 
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     /** Blocco con impronta/PIN: una volta per processo, cosi' non si ripete a ogni rotazione. */
     private val locked = MutableStateFlow(false)
     private val lockLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        if (r.resultCode == RESULT_OK) { unlockedThisProcess = true; locked.value = false }
+        if (r.resultCode == RESULT_OK) {
+            unlockedThisProcess = true; locked.value = false
+            afterUnlock?.let { afterUnlock = null; runCommand(it) }
+        }
     }
 
     private fun requestUnlock() = lockLauncher.launch(Intent(this, LockActivity::class.java))
@@ -175,6 +184,7 @@ class MainActivity : ComponentActivity() {
         // Android 12+ it hands the splash view over to the app's process, and on the API 34 test
         // emulators that handover took the whole emulator down.
         installSplashScreen()
+        PixelIntro.maybePlay(this, savedInstanceState)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         // Asked for on the first sync run or schedule, not here (see NotificationAsk).
@@ -187,6 +197,7 @@ class MainActivity : ComponentActivity() {
         savedInstanceState?.getInt(EXTRA_TAB, -1)?.let { if (it >= 0) tabRequests.value = it }
         savedInstanceState?.getString(EXTRA_TOOL)?.let { toolRequests.value = it }
         savedInstanceState?.getString(EXTRA_TARGET)?.let { targetRequests.value = it }
+        savedInstanceState?.getString(EXTRA_CONFIRM)?.let { confirmRequests.value = it }
         if (savedInstanceState == null) com.xlollx.songport.sync.SupportPrompt.opened(Store.get(this))
         if (Store.get(this).data.settings.appLock && !unlockedThisProcess) {
             locked.value = true
@@ -199,14 +210,18 @@ class MainActivity : ComponentActivity() {
             // Light chosen on a dark phone otherwise leaves white clock and icons on a light page.
             val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
             val appDark = when (themeMode) { ThemeMode.SYSTEM -> systemDark; ThemeMode.LIGHT -> false; ThemeMode.DARK -> true }
-            androidx.compose.runtime.DisposableEffect(appDark) {
+            val woodHeader = com.xlollx.songport.ui.ThemeStyle.of(settings.settings.themeStyle).woodBars
+            // The home-screen widgets wear their style: redrawn as soon as it (or the app's) changes.
+            androidx.compose.runtime.LaunchedEffect(settings.settings.widgetStyle ?: settings.settings.themeStyle) { com.xlollx.songport.widget.Widgets.refresh(this@MainActivity) }
+            androidx.compose.runtime.DisposableEffect(appDark, woodHeader) {
                 enableEdgeToEdge(
-                    statusBarStyle = androidx.activity.SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { appDark },
+                    // Walnut's header is wood in light mode too: light icons over it.
+                    statusBarStyle = androidx.activity.SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { appDark || woodHeader },
                     navigationBarStyle = androidx.activity.SystemBarStyle.auto(LIGHT_SCRIM, DARK_SCRIM) { appDark },
                 )
                 onDispose {}
             }
-            AppTheme(mode = themeMode, dynamicColor = settings.settings.dynamicColor) {
+            AppTheme(mode = themeMode, dynamicColor = settings.settings.dynamicColor, style = settings.settings.themeStyle, texture = settings.settings.themeTexture, fillCards = settings.settings.themeFillCards) {
                 val isLocked by locked.collectAsState()
                 // The window's shape (phone, phone on its side, tablet), worked out here once for every screen.
                 val config = androidx.compose.ui.platform.LocalConfiguration.current
@@ -223,6 +238,11 @@ class MainActivity : ComponentActivity() {
                         com.xlollx.songport.ui.TourOverlay()
                         // "Support Trackhop" from anywhere: Ko-fi or GitHub Sponsors.
                         com.xlollx.songport.ui.SupportChooserHost()
+                        // A run asked by an intent that is not ours (automation off): one tap, after the lock.
+                        val confirm by confirmRequests.collectAsState()
+                        confirm?.let { cmd ->
+                            RunConfirm(cmd, onRun = { confirmRequests.value = null; runCommand(cmd) }, onDismiss = { confirmRequests.value = null })
+                        }
                     }
                 }
             }
@@ -234,13 +254,14 @@ class MainActivity : ComponentActivity() {
         tabRequests.value.let { if (it >= 0) outState.putInt(EXTRA_TAB, it) }
         toolRequests.value?.let { outState.putString(EXTRA_TOOL, it) }
         targetRequests.value?.let { outState.putString(EXTRA_TARGET, it) }
+        confirmRequests.value?.let { outState.putString(EXTRA_CONFIRM, it) }
     }
 
     override fun onResume() {
         super.onResume()
         com.xlollx.songport.auth.AuthFlow.onAppResumed(this)
         // A radio sync whose window is open listens from here if it could not start in the background.
-        runCatching { com.xlollx.songport.sync.RadioPlan.refresh(this, start = true) }
+        runCatching { com.xlollx.songport.sync.RadioPlan.refresh(this, start = true, foreground = true) }
         // Which services are signed in, read once in the background for the editors (a sign-in may have just happened elsewhere).
         com.xlollx.songport.ui.Connections.refreshAsync(com.xlollx.songport.platform.AndroidEnv.of(this)) { slow ->
             android.util.Log.d("tkh.vornelle", "slow sign-in checks (ms): $slow")
@@ -256,6 +277,25 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if (isFinishing) NotificationAsk.request = null
         super.onDestroy()
+    }
+
+    /** Runs [cmd] ([Automation.Command]): what the shortcuts always did, a message and, for one sync, its card. */
+    private fun runCommand(cmd: String) {
+        val data = Store.get(this).data
+        when {
+            cmd == Automation.Command.ALL -> messages.value = getString(if (Scheduler.runNow(this, SyncWorker.ALL)) R.string.running else R.string.offline_queued_all)
+            cmd.startsWith(Automation.Command.SYNC) -> {
+                val id = cmd.removePrefix(Automation.Command.SYNC)
+                val job = Store.get(this).job(id) ?: return
+                messages.value = if (Scheduler.runNow(this, id)) getString(R.string.running) else getString(R.string.offline_queued, job.name)
+                com.xlollx.songport.ui.JobFocus.request.value = id; tabRequests.value = TAB_SYNCS
+            }
+            // The shortcut of a multi sync: its syncs run in turn, and the Syncs list shows.
+            cmd.startsWith(Automation.Command.GROUP) -> Automation.findGroup(data, cmd.removePrefix(Automation.Command.GROUP))?.let { g ->
+                if (Automation.runGroup(this, g)) messages.value = getString(R.string.running)
+                tabRequests.value = TAB_SYNCS
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -275,22 +315,27 @@ class MainActivity : ComponentActivity() {
             if (!restored && !fromRecents) targetRequests.value = t
         }
         when (i?.action) {
-            ACTION_SYNC_ALL -> {
-                messages.value = getString(if (Scheduler.runNow(this, SyncWorker.ALL)) R.string.running else R.string.offline_queued_all)
+            // "Sync all" (the launcher's shortcut) and our shortcuts of one sync: MainActivity is exported,
+            // so any app can send these. Never behind the lock; at once only for our own shortcuts (their
+            // token) or with automation on in Settings, as for AutomationReceiver; else asked with a tap.
+            ACTION_SYNC_ALL, ACTION_RUN_SYNC -> {
+                val cmd = Automation.Command.of(i.action == ACTION_SYNC_ALL, i.getStringExtra(Automation.EXTRA_SYNC), i.getStringExtra(Automation.EXTRA_GROUP))
+                val token = i.getStringExtra(Automation.EXTRA_TOKEN)
+                i.removeExtra(Automation.EXTRA_TOKEN)
                 i.action = null
-            }
-            ACTION_NEW_SYNC -> { newSyncRequests.value = true; i.action = null }
-            // A launcher shortcut of one sync: run it, and show its card.
-            ACTION_RUN_SYNC -> {
-                i.getStringExtra(com.xlollx.songport.automation.Automation.EXTRA_SYNC)?.let { id ->
-                    val job = com.xlollx.songport.data.Store.get(this).job(id)
-                    if (job != null) {
-                        messages.value = if (Scheduler.runNow(this, id)) getString(R.string.running) else getString(R.string.offline_queued, job.name)
-                        com.xlollx.songport.ui.JobFocus.request.value = id; tabRequests.value = TAB_SYNCS
+                // Made anew with the same intent (the process was closed): the question, if any, came back with the saved state.
+                if (cmd != null && !restored && Automation.Command.exists(Store.get(this).data, cmd)) {
+                    when {
+                        !Automation.runsWithoutAsking(token, Automation.shortcutToken(this), Automation.enabled(this)) -> {
+                            com.xlollx.songport.data.Diagnostics.log(this, "automation", "${cmd.substringBefore(':')} from a shortcut or another app: asked first (automation is off)")
+                            confirmRequests.value = cmd
+                        }
+                        Store.get(this).data.settings.appLock && !unlockedThisProcess -> afterUnlock = cmd
+                        else -> runCommand(cmd)
                     }
                 }
-                i.action = null
             }
+            ACTION_NEW_SYNC -> { newSyncRequests.value = true; i.action = null }
         }
         if (i?.action == Intent.ACTION_SEND) {
             // A shared playlist's invite, sent to Trackhop from a chat: the join form, not a music link.
@@ -317,7 +362,8 @@ class MainActivity : ComponentActivity() {
                 i.action = null
             }
         }
-        i?.getStringExtra(EXTRA_MESSAGE)?.let { if (it.isNotBlank()) messages.value = it; i.removeExtra(EXTRA_MESSAGE) }
+        // Only from this app's own screens: this one is open to other apps, which must not put words in it (#22).
+        i?.getStringExtra(EXTRA_MESSAGE)?.let { if (it.isNotBlank() && i.getStringExtra(EXTRA_MESSAGE_KEY) == messageKey) messages.value = it; i.removeExtra(EXTRA_MESSAGE); i.removeExtra(EXTRA_MESSAGE_KEY) }
         // A tool asked by name (older notifications, still in the shade after an update; the UI tests): opened
         // as a notice's target, tab and page together. Its tab extra is not applied apart: that request used
         // to close the tool it had just opened (the "N tracks can no longer be played" notice opened the home).
@@ -353,6 +399,12 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_MESSAGE = "message"
+        private const val EXTRA_MESSAGE_KEY = "messageKey"
+        /** Known to this process only: what proves a message came from one of its screens. */
+        private val messageKey: String = java.util.UUID.randomUUID().toString()
+
+        /** [message] for the banner, from one of this app's screens. */
+        fun withMessage(i: Intent, message: String): Intent = i.putExtra(EXTRA_MESSAGE, message).putExtra(EXTRA_MESSAGE_KEY, messageKey)
         const val EXTRA_TAB = "tab"
         const val EXTRA_TOOL = "tool"
         const val EXTRA_OPEN_RELEASE = "openRelease"
@@ -394,6 +446,8 @@ class MainActivity : ComponentActivity() {
         const val TAB_DISCOVER = 5
 
         @Volatile var unlockedThisProcess = false
+        /** A run waiting for its tap ([confirmRequests]), kept when the activity is made anew. */
+        private const val EXTRA_CONFIRM = "confirm_run"
 
         /**
          * A notice that leads out of the app: the update's flow (Trackhop's own release page on GitHub,
@@ -402,6 +456,8 @@ class MainActivity : ComponentActivity() {
         fun openOutside(ctx: android.content.Context, r: NotifRoute) {
             val u = r.link
             when {
+                // The GitHub build's own update screen (download, check, install) before the browser.
+                r.update && com.xlollx.songport.update.AppUpdates.selfInstall -> com.xlollx.songport.update.AppUpdates.open(ctx)
                 r.update && u != null && u.startsWith("$RELEASES_PREFIX/") -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u))) }
                 r.update -> com.xlollx.songport.update.AppUpdates.open(ctx)
                 u != null && (u.startsWith("https://") || u.startsWith("http://")) -> runCatching {
@@ -496,7 +552,7 @@ private fun MainScreen(
         // A service with an account that can take a new playlist: not the files themselves, not a
         // read-only source, not one that writes to a single fixed list (Last.fm's loved tracks).
         val target = Providers.connectors().firstOrNull {
-            it.serviceId != LocalFilesProvider.serviceId && it.requiresAuth && it.isConnected(ctx) && it.canWrite && it.canCreatePlaylists
+            it.serviceId != LocalFilesProvider.serviceId && it.requiresAuth && it.canWrite && it.canCreatePlaylists && com.xlollx.songport.ui.Connections.isConnected(com.xlollx.songport.platform.AndroidEnv.of(ctx), it)
         }
         // No name yet: the editor opens as a new sync, and saving names it after the file.
         editing = newJob().copy(
@@ -521,6 +577,8 @@ private fun MainScreen(
     // "Trackhop in numbers", from the Tools list or the Syncs header.
     var statsOpen by rememberSaveable { mutableStateOf(false) }
     var backupOpen by rememberSaveable { mutableStateOf(false) }
+    // Settings › Advanced › Show connections.
+    var connectionsOpen by rememberSaveable { mutableStateOf(false) }
     // Shared playlists: opened from Tools, a card's menu or an invite link (SharedUi.request).
     var sharedOpen by rememberSaveable { mutableStateOf(false) }
     // One playlist on several services: NwayUi.NEW for a new group, else the id of the group whose page is open.
@@ -550,7 +608,7 @@ private fun MainScreen(
         if (toolRequest == MainActivity.TOOL_UNPLAYABLE) {
             toolRequests.value = null
             tab = MainActivity.TAB_TOOLS
-            unplayableProvider = Providers.connectors().firstOrNull { it.detectsUnplayable && it.isConnected(ctx) }
+            unplayableProvider = Providers.connectors().firstOrNull { it.detectsUnplayable && com.xlollx.songport.ui.Connections.isConnected(com.xlollx.songport.platform.AndroidEnv.of(ctx), it) }
         }
         if (toolRequest == MainActivity.TOOL_FOLLOWED) {
             toolRequests.value = null
@@ -559,6 +617,14 @@ private fun MainScreen(
         }
     }
     var previewJob by rememberSaveable(stateSaver = JobSaver) { mutableStateOf<SyncJob?>(null) }
+    // "See matches" of a sync, from its card's menu.
+    var matchesJob by rememberSaveable(stateSaver = JobSaver) { mutableStateOf<SyncJob?>(null) }
+    val matchViewAsked by com.xlollx.songport.ui.MatchViewFocus.request.collectAsState()
+    LaunchedEffect(matchViewAsked) {
+        val id = matchViewAsked ?: return@LaunchedEffect
+        com.xlollx.songport.ui.MatchViewFocus.request.value = null
+        matchesJob = store.data.jobs.firstOrNull { it.id == id }
+    }
     // A sync's target playlist, opened from the track count on its card.
     var targetJob by rememberSaveable(stateSaver = JobSaver) { mutableStateOf<SyncJob?>(null) }
     // Two playlist links shared at once: "how compatible are we?" in Discover.
@@ -583,23 +649,30 @@ private fun MainScreen(
     var connectNow by rememberSaveable(stateSaver = ProviderSaver) { mutableStateOf<MusicProvider?>(null) }
     var firstSyncFor by rememberSaveable { mutableStateOf<String?>(null) }
     var firstSyncReady by rememberSaveable { mutableStateOf<String?>(null) }
+    // New sync › Listen on Alexa (AlexaShortcutDialog).
+    var alexaShortcut by rememberSaveable { mutableStateOf(false) }
     // Settings › About › What's new: the newest release's sheet, on demand.
     var whatsNewAsked by rememberSaveable { mutableStateOf(false) }
     /** [ask]: the button itself was tapped, so which kind is asked first when a multi sync can be made (two services to write to); a shortcut or the tour go straight to the classic editor. */
+    fun multiSyncOffered() = com.xlollx.songport.Features.v2(data.settings) && com.xlollx.songport.ui.writableServices(ctx, needsCreate = false).size >= 2
     fun startNewSync(ask: Boolean = false) {
-        if (!Providers.connectors().any { it.requiresAuth && it.isConnected(ctx) }) firstSheet = true
-        else if (ask && com.xlollx.songport.ui.Tour.step.value == null && com.xlollx.songport.Features.v2(data.settings) && com.xlollx.songport.ui.writableServices(ctx, needsCreate = false).size >= 2) newSyncChooser = true
+        if (com.xlollx.songport.ui.Connections.connected(com.xlollx.songport.platform.AndroidEnv.of(ctx), Providers.connectors().filter { it.requiresAuth }).isEmpty()) firstSheet = true
+        else if (ask && com.xlollx.songport.ui.Tour.step.value == null && (multiSyncOffered() || com.xlollx.songport.ui.alexaShortcutAvailable(ctx))) newSyncChooser = true
         else editing = newJob()
     }
     if (newSyncChooser) com.xlollx.songport.ui.NewSyncChooser(
         onDismiss = { newSyncChooser = false },
         onClassic = { newSyncChooser = false; editing = newJob() },
-        onMulti = { newSyncChooser = false; nwayStart = null; nwayEdit = com.xlollx.songport.ui.NwayUi.NEW },
+        onMulti = if (multiSyncOffered()) ({ newSyncChooser = false; nwayStart = null; nwayEdit = com.xlollx.songport.ui.NwayUi.NEW }) else null,
+        onAlexa = if (com.xlollx.songport.ui.alexaShortcutAvailable(ctx)) ({ newSyncChooser = false; alexaShortcut = true }) else null,
     )
+    if (alexaShortcut) com.xlollx.songport.ui.AlexaShortcutDialog(onDismiss = { alexaShortcut = false })
     // An idea for one service (ServiceIdeas), from the Syncs tab or the first sign-in: its page, filled in.
     var dedupeFor by rememberSaveable { mutableStateOf<String?>(null) }
     // "All tracks to fix" in a sync's review: Tools opens on Saved matches.
     var matchesAsked by rememberSaveable { mutableStateOf(false) }
+    // Tools › Missing on my server asked for: "" = the whole list, else one sync's id.
+    var wantedAsked by rememberSaveable { mutableStateOf<String?>(null) }
     var aiSetupAsked by rememberSaveable { mutableStateOf(false) }
     // Import file / Paste a list asked from the Accounts File card: done in Tools › File playlists (#85).
     var filesAsked by rememberSaveable { mutableStateOf<com.xlollx.songport.ui.FilesStart?>(null) }
@@ -710,9 +783,9 @@ private fun MainScreen(
             // A widget, a notification or a shortcut asked for a tab: the pages left open over the tabs
             // (How to, the log, a tool…) would hide it, so they close. The sync editor and a setup
             // guide stay open: closing them would lose what was being typed.
-            previewJob = null; targetJob = null; unmatchedReport = null; filesOpen = false; logOpen = false
+            previewJob = null; matchesJob = null; targetJob = null; unmatchedReport = null; filesOpen = false; logOpen = false
             howToOpen = false; manageProvider = null; scanProvider = null; unplayableProvider = null
-            transferOpen = false; statsOpen = false; backupOpen = false; tipsOpen = false; sharedOpen = false
+            transferOpen = false; statsOpen = false; backupOpen = false; connectionsOpen = false; tipsOpen = false; sharedOpen = false
             // A group's page closes too; one being made stays, like the sync editor.
             if (nwayOpen != com.xlollx.songport.ui.NwayUi.NEW) nwayOpen = null
             newSyncChooser = false
@@ -731,17 +804,18 @@ private fun MainScreen(
         if (t == null) return@LaunchedEffect
         val r = com.xlollx.songport.NotifRoutes.resolve(t, store.data)
         if (r.update || r.link != null) { MainActivity.openOutside(ctx, r); return@LaunchedEffect }
-        previewJob = null; targetJob = null; unmatchedReport = null; filesOpen = false; logOpen = false
+        previewJob = null; matchesJob = null; targetJob = null; unmatchedReport = null; filesOpen = false; logOpen = false
         howToOpen = false; manageProvider = null; scanProvider = null; unplayableProvider = null
-        transferOpen = false; statsOpen = false; backupOpen = false; tipsOpen = false; sharedOpen = false
+        transferOpen = false; statsOpen = false; backupOpen = false; connectionsOpen = false; tipsOpen = false; sharedOpen = false
         if (nwayOpen != com.xlollx.songport.ui.NwayUi.NEW) nwayOpen = null
         newSyncChooser = false
         if (r.tab >= 0) tab = r.tab
         r.focusJob?.let { com.xlollx.songport.ui.JobFocus.request.value = it }
         r.review?.let { unmatchedReport = it }
         r.group?.let { if (nwayOpen != com.xlollx.songport.ui.NwayUi.NEW) nwayOpen = it }
-        if (r.unplayable) unplayableProvider = r.unplayableProvider?.let { Providers.byId(it) }?.takeIf { it.detectsUnplayable && it.isConnected(ctx) }
-            ?: Providers.connectors().firstOrNull { it.detectsUnplayable && it.isConnected(ctx) }
+        if (r.unplayable) unplayableProvider = r.unplayableProvider?.let { Providers.byId(it) }?.takeIf { it.detectsUnplayable && com.xlollx.songport.ui.Connections.isConnected(com.xlollx.songport.platform.AndroidEnv.of(ctx), it) }
+            ?: Providers.connectors().firstOrNull { it.detectsUnplayable && com.xlollx.songport.ui.Connections.isConnected(com.xlollx.songport.platform.AndroidEnv.of(ctx), it) }
+        r.wanted?.let { wantedAsked = it }
         if (r.followed) followedAsked = true
         r.connector?.let { com.xlollx.songport.ui.ConnectorFocus.request.value = it }
         if (r.log) logOpen = true
@@ -831,6 +905,7 @@ private fun MainScreen(
     // One screen on top of the tabs at a time, in this order of precedence. The key names which
     // one is open, so switching animates and the predictive-back preview knows what to move.
     val preview = previewJob
+    val matchesOf = matchesJob
     val wizard = wizardFor
     val unmatched = unmatchedReport
     val manage = manageProvider
@@ -842,6 +917,7 @@ private fun MainScreen(
     val targetId = targetOf?.target?.playlistId
     val overlay: String? = when {
         preview != null -> "preview:" + preview.id
+        matchesOf != null -> "matches:" + matchesOf.id
         targetOf != null && targetProvider != null && targetId != null -> "target:" + targetOf.id
         wizard != null -> "wizard:" + wizard.id
         unmatched != null -> "unmatched:$unmatched"
@@ -854,6 +930,7 @@ private fun MainScreen(
         transferOpen -> "transfer"
         statsOpen -> "stats"
         backupOpen -> "backup"
+        connectionsOpen -> "connections"
         sharedOpen -> "shared"
         nwayEdit != null -> "nway-edit:$nwayEdit"
         nwayOpen != null -> "nway:$nwayOpen"
@@ -886,6 +963,7 @@ private fun MainScreen(
         ReadableWidth { BackAwareScreen(overlay) {
             when {
                 preview != null -> PreviewScreen(preview, onClose = { previewJob = null }) { j -> Scheduler.runNow(ctx, j.id); previewJob = null }
+                matchesOf != null -> com.xlollx.songport.ui.MatchViewScreen(matchesOf, onClose = { matchesJob = null })
                 targetOf != null && targetProvider != null && targetId != null -> com.xlollx.songport.ui.PlaylistTracksScreen(
                     targetProvider, com.xlollx.songport.model.Playlist(targetId, targetOf.target.playlistName),
                     onClose = { targetJob = null }, onChanged = {},
@@ -901,11 +979,11 @@ private fun MainScreen(
                             ?: Providers.byId(com.xlollx.songport.ui.addConnector(store, service, service.displayName).also { Scheduler.applyKeepAlive(ctx) }) ?: service
                     }
                 }) { wizardFor = null }
-                unmatched != null -> UnmatchedScreen(unmatched, onAllToFix = { unmatchedReport = null; matchesAsked = true; tab = MainActivity.TAB_TOOLS }) { unmatchedReport = null }
+                unmatched != null -> UnmatchedScreen(unmatched, onAllToFix = { unmatchedReport = null; matchesAsked = true; tab = MainActivity.TAB_TOOLS }, onWanted = { unmatchedReport = null; wantedAsked = it; tab = MainActivity.TAB_TOOLS }) { unmatchedReport = null }
                 filesOpen -> FilesScreen(onClose = { filesOpen = false }, onSendTo = { id, name ->
                     filesOpen = false
                     sendToService(id, name)
-                })
+                }, onSyncStarted = { filesOpen = false; tab = MainActivity.TAB_SYNCS })
                 logOpen -> LogScreen(data, onClose = { logOpen = false }) { unmatchedReport = it }
                 howToOpen -> com.xlollx.songport.ui.HowToScreen(onClose = { howToOpen = false }) {
                     com.xlollx.songport.ui.TourOffer { com.xlollx.songport.ui.Tour.start() }
@@ -916,6 +994,7 @@ private fun MainScreen(
                 transferOpen -> TransferScreen(onClose = { transferOpen = false }, onDone = { transferOpen = false; tab = MainActivity.TAB_SYNCS })
                 statsOpen -> com.xlollx.songport.ui.StatsScreen(data, onClose = { statsOpen = false })
                 backupOpen -> com.xlollx.songport.ui.BackupScreen(onClose = { backupOpen = false })
+                connectionsOpen -> com.xlollx.songport.ui.ConnectionsScreen(onClose = { connectionsOpen = false })
                 sharedOpen -> com.xlollx.songport.ui.SharedScreen(onClose = { sharedOpen = false })
                 nwayEdit != null -> com.xlollx.songport.ui.NwayEditorScreen(
                     groupId = nwayEdit?.takeIf { it != com.xlollx.songport.ui.NwayUi.NEW }, startSource = nwayStart, addTarget = nwayAddTarget,
@@ -1033,6 +1112,23 @@ private fun MainScreen(
     val barScroll = androidx.compose.material3.TopAppBarDefaults.enterAlwaysScrollBehavior()
     val barSlides = layout.short && tab == MainActivity.TAB_SYNCS
     androidx.compose.runtime.LaunchedEffect(barSlides) { if (!barSlides) barScroll.state.heightOffset = 0f }
+    // The sync list's search: behind a magnifier on its status line, or in the bar's one row on a low window.
+    val searchField: @Composable (Modifier) -> Unit = { m ->
+        // As many as the list shows as syncs (a multi sync once), the number of its "1 of N syncs" line.
+        val listed = androidx.compose.runtime.remember(data) { com.xlollx.songport.ui.NwayUi.listedSyncs(data).size }
+        com.xlollx.songport.ui.SyncSearchField(syncFilter.value, listed, m.widthIn(max = 520.dp).fillMaxWidth()) { f ->
+            // The preview code (see PreviewCode) turns the 1.18 preview on and is not kept as a search.
+            if (!BuildConfig.V2 && com.xlollx.songport.PreviewCode.matches(f.query)) {
+                store.updateSettings { it.copy(preview2 = true) }
+                android.widget.Toast.makeText(ctx, ctx.getString(R.string.settings_preview2) + " ✓", android.widget.Toast.LENGTH_SHORT).show()
+                syncFilter.value = f.copy(query = "")
+            } else syncFilter.value = f
+        }
+    }
+    // "Sync all", put in the header by the sync list (it knows what runs).
+    val syncsHeaderAction = remember { androidx.compose.runtime.mutableStateOf<(@Composable () -> Unit)?>(null) }
+    // Whether the sync list is at its top: "New sync" is extended there, round while it scrolls.
+    val syncsAtTop = remember { androidx.compose.runtime.mutableStateOf(true) }
     Scaffold(
         modifier = Modifier.weight(1f).then(if (barSlides) Modifier.nestedScroll(barScroll.nestedScrollConnection) else Modifier),
         topBar = {
@@ -1043,29 +1139,21 @@ private fun MainScreen(
                 // Syncs: the mark, then the search of the list from one sync on (it used to wait for five; also while
                 // the crowded-schedule card's "Show them" is on, as the chips), in the width the buttons leave.
                 val finder = onSyncs && data.syncs.isNotEmpty()
+                // A tall window: the previews' header, the large "Syncs" title with Sync all, the bell and the cup; the search
+                // is on the status line under it. A low one (a phone on its side): the mark, the search, the buttons, in one row.
+                val largeHeader = onSyncs && !layout.short
+                Column {
                 AppTopBar(
-                    if (onSyncs) "" else stringResource(label), scrollBehavior = if (barSlides) barScroll else null,
+                    if (onSyncs && !largeHeader) "" else stringResource(label), scrollBehavior = if (barSlides) barScroll else null, large = true,
                     // Clear: the page's glow goes on behind the bar, with no edge under it.
                     containerColor = Color.Transparent,
-                    beside = if (finder) ({
-                        // No wider than reads well in a wide window; in a narrow one it is what gives way.
-                        Box(Modifier.weight(1f).padding(end = 4.dp)) {
-                            // As many as the list shows as syncs (a multi sync once), the number of its "1 of N syncs" line.
-                            val listed = androidx.compose.runtime.remember(data) { com.xlollx.songport.ui.NwayUi.listedSyncs(data).size }
-                            com.xlollx.songport.ui.SyncSearchField(syncFilter.value, listed, Modifier.widthIn(max = 520.dp).fillMaxWidth()) { f ->
-                                // The preview code (see PreviewCode) turns the 1.18 preview on and is not kept as a search.
-                                if (!BuildConfig.V2 && com.xlollx.songport.PreviewCode.matches(f.query)) {
-                                    store.updateSettings { it.copy(preview2 = true) }
-                                    android.widget.Toast.makeText(ctx, ctx.getString(R.string.settings_preview2) + " ✓", android.widget.Toast.LENGTH_SHORT).show()
-                                    syncFilter.value = f.copy(query = "")
-                                } else syncFilter.value = f
-                            }
-                        }
-                    }) else null,
+                    // No wider than reads well in a wide window; in a narrow one it is what gives way.
+                    beside = if (finder && !largeHeader) ({ Box(Modifier.weight(1f).padding(end = 4.dp)) { searchField(Modifier) } }) else null,
                 ) {
                     // What the parts of a sync card and of an account card mean: one "?" for each list.
                     when (tab) {
                         MainActivity.TAB_SYNCS -> {
+                            syncsHeaderAction.value?.invoke()
                             // Round buttons, 48dp each at any width and font size: the bell (the notices, and the update's
                             // arrow on it whenever there is one: 2.2), then the cup. The cards' "?" lives beside Sync all, in the list (owner, 12/11).
                             com.xlollx.songport.ui.NotificationBell { targetRequests.value = it }
@@ -1080,6 +1168,7 @@ private fun MainScreen(
                         }
                     }
                 }
+                }
             }
         },
         // While syncs are selected their action bar sits where the snackbar would go: the snackbar goes above it
@@ -1088,37 +1177,19 @@ private fun MainScreen(
         bottomBar = {
             // Glass: the bar is translucent and blurs the content scrolling under it (Android 12+;
             // older phones get a plain translucent surface).
-            if (!layout.rail) Column(
-                Modifier
-                    .onSizeChanged { barHeightPx = it.height }
-                    .hazeEffect(state = haze, style = HazeMaterials.thin(MaterialTheme.colorScheme.surface)),
-            ) {
-                HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-                NavigationBar(containerColor = Color.Transparent, windowInsets = NavigationBarDefaults.windowInsets) {
-                    tabs.forEach { (label, icon, index) ->
-                        val name = stringResource(label)
-                        NavigationBarItem(
-                            modifier = tabModifier(index),
-                            selected = tab == index,
-                            onClick = { onTab(index) },
-                            icon = { Icon(icon, contentDescription = if (bigText) name else null) },
-                            label = { TabLabel(name) },
-                            alwaysShowLabel = !bigText,
-                        )
-                    }
-                }
-            }
+            if (!layout.rail) com.xlollx.songport.ui.ThemedTabBar(
+                tabs, tab, onTab, tabModifier, bigText, haze,
+                Modifier.onSizeChanged { barHeightPx = it.height },
+            )
         },
         floatingActionButton = {
             // With the rail the action heads the rail instead.
             if (!layout.rail) when (tab) {
-                MainActivity.TAB_SYNCS -> if (syncSelection.value.isEmpty() && !syncSelecting.value) ExtendedFloatingActionButton(
+                // In the style's fill; extended at the list's top, a round "+" while it scrolls.
+                MainActivity.TAB_SYNCS -> if (syncSelection.value.isEmpty() && !syncSelecting.value) com.xlollx.songport.ui.ThemedNewSyncButton(
+                    expanded = syncsAtTop.value, label = stringResource(R.string.new_sync),
                     modifier = Modifier.tourTarget(com.xlollx.songport.ui.TourTarget.NEW_SYNC),
-                    onClick = { startNewSync(ask = true) },
-                    // The extended button clears its text from the semantics: the icon names it for TalkBack.
-                    icon = { Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.new_sync)) },
-                    text = { Text(stringResource(R.string.new_sync)) },
-                )
+                ) { startNewSync(ask = true) }
                 MainActivity.TAB_ACCOUNTS -> ExtendedFloatingActionButton(
                     onClick = { addConnector = true },
                     icon = { Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.connector_add)) },
@@ -1136,10 +1207,12 @@ private fun MainScreen(
             // Not the sync list: its search field is at the top, and the cards go on under the keyboard
             // as they do under the glass bar (the list pads its own end to clear it).
             // The tab's glow, behind the bar and the page; not under an open tool, which has a bar of its own.
-            val backdrop = if ((tab == MainActivity.TAB_TOOLS && toolSubpage) || (tab == MainActivity.TAB_DISCOVER && discoverSubpage)) null else com.xlollx.songport.ui.PageBackdrop.of(tab)
+            // A style with a material of its own draws its page instead (brushed metal, grooves, the face).
+            val themed = !com.xlollx.songport.ui.LocalThemeLook.current.isDefault
+            val backdrop = if (themed || (tab == MainActivity.TAB_TOOLS && toolSubpage) || (tab == MainActivity.TAB_DISCOVER && discoverSubpage)) null else com.xlollx.songport.ui.PageBackdrop.of(tab)
             // One modifier per glow: recomposing this page does not paint it again.
             val glow = remember(backdrop) { Modifier.pageBackdrop(backdrop) }
-            Box(Modifier.fillMaxSize().then(glow).hazeSource(state = haze).padding(top = padding.calculateTopPadding()).then(if (tab == MainActivity.TAB_SYNCS) Modifier else Modifier.imePadding())) {
+            Box(Modifier.fillMaxSize().themePage().then(glow).hazeSource(state = haze).padding(top = padding.calculateTopPadding()).then(if (tab == MainActivity.TAB_SYNCS) Modifier else Modifier.imePadding())) {
             // A readable column in the middle of a wide window; the sync cards get room for two columns.
             Column(Modifier.fillMaxSize()) {
             // No internet: a slim line at the top of the other tabs (the Syncs tab says it in its status line).
@@ -1194,6 +1267,10 @@ private fun MainScreen(
                     selectModeState = syncSelecting,
                     onMessage = { msg -> snackScope.launch { snackbar.currentSnackbarData?.dismiss(); snackbar.showSnackbar(msg) } },
                     onOpenGroup = { nwayOpen = it },
+                    headerAction = syncsHeaderAction,
+                    atTop = syncsAtTop,
+                    searchField = if (data.syncs.isNotEmpty()) searchField else null,
+                    searchInBar = layout.short,
                 )
                 MainActivity.TAB_ACCOUNTS -> AccountsScreen(snackbar, addConnector, { addConnector = it }, { wizardFor = it }, onManageFiles = { filesOpen = true }, onSendTo = sendToService,
                     onFilesInTools = { filesAsked = it; tab = MainActivity.TAB_TOOLS },
@@ -1216,8 +1293,8 @@ private fun MainScreen(
                     },
                     onReview = { unmatchedReport = it },
                 )
-                MainActivity.TAB_TOOLS -> ToolsScreen(snackbar, onManageFiles = { filesOpen = true }, onSendTo = sendToService, onTransfer = { transferOpen = true }, onSyncStarted = { tab = MainActivity.TAB_SYNCS }, onManage = { manageProvider = it }, onScan = { scanProvider = it }, onUnplayable = { unplayableProvider = it }, onSubpage = { toolSubpage = it }, onGoToAccounts = { tab = MainActivity.TAB_ACCOUNTS }, onStats = { statsOpen = true }, onBackup = { backupOpen = true }, openDedupe = dedupeFor, onDedupeOpened = { dedupeFor = null }, openAiSetup = aiSetupAsked, onAiSetupOpened = { aiSetupAsked = false }, onReview = { unmatchedReport = it }, openMatches = matchesAsked, onMatchesOpened = { matchesAsked = false }, openFiles = filesAsked, onFilesOpened = { filesAsked = null })
-                else -> SettingsScreen(data, store, snackbar, onSetup = { wizardFor = it }, onOpenLog = { logOpen = true }, onHowTo = { howToOpen = true }, onBackup = { backupOpen = true }, onWhatsNew = { whatsNewAsked = true },
+                MainActivity.TAB_TOOLS -> ToolsScreen(snackbar, onManageFiles = { filesOpen = true }, onSendTo = sendToService, onTransfer = { transferOpen = true }, onSyncStarted = { tab = MainActivity.TAB_SYNCS }, onManage = { manageProvider = it }, onScan = { scanProvider = it }, onUnplayable = { unplayableProvider = it }, onSubpage = { toolSubpage = it }, onGoToAccounts = { tab = MainActivity.TAB_ACCOUNTS }, onStats = { statsOpen = true }, onBackup = { backupOpen = true }, openDedupe = dedupeFor, onDedupeOpened = { dedupeFor = null }, openAiSetup = aiSetupAsked, onAiSetupOpened = { aiSetupAsked = false }, onReview = { unmatchedReport = it }, openMatches = matchesAsked, onMatchesOpened = { matchesAsked = false }, openFiles = filesAsked, onFilesOpened = { filesAsked = null }, openWanted = wantedAsked, onWantedOpened = { wantedAsked = null })
+                else -> SettingsScreen(data, store, snackbar, onSetup = { wizardFor = it }, onOpenLog = { logOpen = true }, onHowTo = { howToOpen = true }, onBackup = { backupOpen = true }, onConnections = { connectionsOpen = true }, onWhatsNew = { whatsNewAsked = true },
                     onTips = { tipsOpen = true }, focusAutomation = focusAutomation, onAutomationFocused = { focusAutomation = false })
             } } } }
             }
@@ -1233,7 +1310,7 @@ private fun MainScreen(
  * shrinks a little to fit instead of losing its end.
  */
 @Composable
-private fun TabLabel(name: String) {
+internal fun TabLabel(name: String) {
     val style = androidx.compose.material3.LocalTextStyle.current
     androidx.compose.foundation.text.BasicText(
         name,
@@ -1261,3 +1338,28 @@ private fun newJob() = SyncJob(
     source = PlaylistRef(provider = ""),
     target = PlaylistRef(provider = ""),
 )
+
+/** "Run every sync now?" (or one sync, or a multi sync) for a run that came from outside, with automation off. */
+@Composable
+private fun RunConfirm(cmd: String, onRun: () -> Unit, onDismiss: () -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val data = Store.get(ctx).data
+    val title = when {
+        cmd == Automation.Command.ALL -> androidx.compose.ui.res.stringResource(R.string.shortcut_sync_all_long)
+        cmd.startsWith(Automation.Command.SYNC) -> data.jobs.firstOrNull { it.id == cmd.removePrefix(Automation.Command.SYNC) }?.name
+        else -> Automation.findGroup(data, cmd.removePrefix(Automation.Command.GROUP))?.name
+    }?.let { if (cmd == Automation.Command.ALL) it else androidx.compose.ui.res.stringResource(R.string.automation_shortcut_run, it) }
+    if (title == null) { androidx.compose.runtime.LaunchedEffect(cmd) { onDismiss() }; return }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { androidx.compose.material3.Text(title) },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onRun) {
+                androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(if (cmd == Automation.Command.ALL) R.string.sync_all else R.string.run_now))
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.cancel)) }
+        },
+    )
+}

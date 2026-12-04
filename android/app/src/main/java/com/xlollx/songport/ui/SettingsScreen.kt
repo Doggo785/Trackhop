@@ -2,10 +2,14 @@ package com.xlollx.songport.ui
 
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Upgrade
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.filled.Texture
+import androidx.compose.material.icons.filled.FormatColorFill
 import com.xlollx.songport.ai.config
 import com.xlollx.songport.providers.*
 import android.app.Activity
@@ -42,10 +46,10 @@ import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BatteryAlert
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Wallpaper
-import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.DeveloperMode
@@ -150,6 +154,8 @@ fun SettingsScreen(
     onOpenLog: () -> Unit = {},
     onHowTo: () -> Unit = {},
     onBackup: () -> Unit = {},
+    /** Advanced › Show connections: the screen of the hosts contacted. */
+    onConnections: () -> Unit = {},
     onWhatsNew: () -> Unit = {},
     /** Help › Widgets, shortcuts and automation: the "Did you know?" page. */
     onTips: () -> Unit = {},
@@ -182,11 +188,47 @@ fun SettingsScreen(
                 themeOpen = false
                 store.updateSettings { it.copy(themeMode = m.name) }
             }
+            val style = ThemeStyle.of(settings.themeStyle)
+            var styleOpen by rememberSaveable { mutableStateOf(false) }
+            var styleAsked by rememberSaveable { mutableStateOf<String?>(null) }
+            PrefRow(Icons.Filled.Palette, stringResource(R.string.settings_theme_style), stringResource(style.label)) { styleOpen = true }
+            if (styleOpen) FitDialog(
+                onDismissRequest = { styleOpen = false },
+                title = { Text(stringResource(R.string.settings_theme_style)) },
+                text = {
+                    StyleChoiceList(style.key, onSelect = { k ->
+                        styleOpen = false
+                        styleAsked = k
+                    })
+                },
+                confirmButton = { TextButton(onClick = { styleOpen = false }) { Text(stringResource(R.string.cancel)) } },
+            )
+            // "Use Walnut?": where it goes, the app and the widgets (each can keep its own).
+            styleAsked?.let { k ->
+                StyleConfirmDialog(ThemeStyle.of(k), onDismiss = { styleAsked = null }) { app, widgets ->
+                    styleAsked = null
+                    store.updateSettings { s ->
+                        val appStyle = if (app) k else s.themeStyle
+                        val widgetStyle = if (widgets) k else s.widgetStyle ?: s.themeStyle
+                        s.copy(themeStyle = appStyle, widgetStyle = widgetStyle.takeIf { it != appStyle })
+                    }
+                    com.xlollx.songport.widget.Widgets.refresh(ctx)
+                }
+            }
+            // The style's material, and how the sync colours are worn: Default fills its cards, the others wear an accent.
+            if (style.material != Material.NONE) PrefSwitch(Icons.Filled.Texture, stringResource(R.string.settings_theme_texture), stringResource(R.string.settings_theme_texture_summary), settings.themeTexture) { v ->
+                store.updateSettings { it.copy(themeTexture = v) }
+            }
+            PrefSwitch(Icons.Filled.FormatColorFill, stringResource(R.string.settings_theme_fill), stringResource(R.string.settings_theme_fill_summary), settings.themeFillCards ?: style.fillCardsByDefault) { v ->
+                store.updateSettings { it.copy(themeFillCards = v) }
+            }
             PrefSwitch(
                 Icons.Filled.Wallpaper,
                 stringResource(R.string.settings_dynamic_color),
-                stringResource(if (dynamicColorAvailable) R.string.settings_dynamic_color_summary else R.string.settings_dynamic_color_unavailable),
-                settings.dynamicColor && dynamicColorAvailable, enabled = dynamicColorAvailable,
+                // The wallpaper's colours are the default style's: a named style keeps its own palette, and says so here.
+                if (style !== ThemeStyle.Default) stringResource(R.string.card_option_by_style, stringResource(style.label))
+                else stringResource(if (dynamicColorAvailable) R.string.settings_dynamic_color_summary else R.string.settings_dynamic_color_unavailable),
+                settings.dynamicColor && dynamicColorAvailable && style === ThemeStyle.Default, enabled = dynamicColorAvailable && style === ThemeStyle.Default,
             ) { v -> store.updateSettings { it.copy(dynamicColor = v) } }
             // Everything about how the sync cards look, in one row that opens: the list stays short.
             var cardStyleOpen by rememberSaveable { mutableStateOf(false) }
@@ -195,7 +237,11 @@ fun SettingsScreen(
             // How coloured sync cards wear their colour, and how their last runs show.
             val accentChoices = CardAccent.entries.map { it.key to stringResource(it.label) }
             var accentOpen by rememberSaveable { mutableStateOf(false) }
-            PrefRow(Icons.Filled.Palette, stringResource(R.string.settings_card_accent), accentChoices.firstOrNull { it.first == settings.cardAccent }?.second ?: accentChoices.first().second) { accentOpen = true }
+            // Only the default style wears the colour as the chosen accent: the others have their own (Satin's strip,
+            // Vinyl's record, Classic's square, Walnut's lamp), so the choice waits, saying why.
+            val ownStyle = ThemeStyle.of(settings.themeStyle).takeIf { it !== ThemeStyle.Default }
+            val byStyle = ownStyle?.let { stringResource(R.string.card_option_by_style, stringResource(it.label)) }
+            if (ownStyle == null) PrefRow(Icons.Filled.Palette, stringResource(R.string.settings_card_accent), accentChoices.firstOrNull { it.first == settings.cardAccent }?.second ?: accentChoices.first().second) { accentOpen = true }
             if (accentOpen) ChoiceDialog(stringResource(R.string.settings_card_accent), accentChoices, settings.cardAccent, onDismiss = { accentOpen = false },
                 note = stringResource(R.string.card_accent_note), trailing = { AccentPreview(CardAccent.entries.firstOrNull { a -> a.key == it } ?: CardAccent.CLASSIC) }) { k ->
                 accentOpen = false
@@ -206,7 +252,7 @@ fun SettingsScreen(
                 "plain" to stringResource(R.string.route_glow_plain), "all" to stringResource(R.string.route_glow_all), "off" to stringResource(R.string.route_glow_off),
             )
             var glowOpen by rememberSaveable { mutableStateOf(false) }
-            PrefRow(Icons.Filled.Palette, stringResource(R.string.settings_route_glow), glowChoices.firstOrNull { it.first == settings.routeGlowMode }?.second ?: glowChoices.first().second) { glowOpen = true }
+            if (ownStyle == null) PrefRow(Icons.Filled.Palette, stringResource(R.string.settings_route_glow), glowChoices.firstOrNull { it.first == settings.routeGlowMode }?.second ?: glowChoices.first().second) { glowOpen = true }
             if (glowOpen) ChoiceDialog(stringResource(R.string.settings_route_glow), glowChoices, settings.routeGlowMode, onDismiss = { glowOpen = false },
                 note = stringResource(R.string.route_glow_note), trailing = { RouteGlowPreview(it) }) { k ->
                 glowOpen = false
@@ -246,9 +292,6 @@ fun SettingsScreen(
             PrefSwitch(Icons.Filled.Star, stringResource(R.string.settings_favorites_on_top), stringResource(R.string.settings_favorites_on_top_summary), settings.favoritesOnTop) { v ->
                 store.updateSettings { it.copy(favoritesOnTop = v) }
             }
-            PrefSwitch(Icons.Filled.Dashboard, stringResource(R.string.settings_new_look), stringResource(R.string.settings_new_look_summary), settings.newLook, help = { HelpButton(Helps.newLook) }) { v ->
-                store.updateSettings { it.copy(newLook = v) }
-            }
             }
             // The "?" beside options, everywhere (ui/Help.kt): on unless turned off here; the guides stay in Help › How to, below.
             PrefSwitch(Icons.AutoMirrored.Outlined.HelpOutline, stringResource(R.string.settings_help_buttons), stringResource(R.string.settings_help_buttons_summary, stringResource(R.string.settings_section_help), stringResource(R.string.howto_title)), settings.helpButtons) { v ->
@@ -286,6 +329,13 @@ fun SettingsScreen(
             PrefSwitch(Icons.Filled.Link, stringResource(R.string.settings_music_links), stringResource(R.string.settings_music_links_summary), musicLinks, help = { HelpButton(Helps.musicLinks) }) { v ->
                 MusicLinks.set(ctx, v); musicLinks = v
             }
+            // Artists and songs never added anywhere (sync/Blocklist): a sync, a Discover playlist, a radio, a playlist made here.
+            var blocklistOpen by rememberSaveable { mutableStateOf(false) }
+            PrefRow(
+                Icons.Filled.Block, stringResource(R.string.blocklist_title),
+                if (settings.blocklist.isEmpty()) stringResource(R.string.blocklist_summary_empty) else stringResource(R.string.blocklist_summary, settings.blocklist.size),
+            ) { blocklistOpen = true }
+            if (blocklistOpen) BlocklistDialog(store, settings.blocklist) { blocklistOpen = false }
             PrefRow(
                 Icons.Filled.BatteryAlert, stringResource(R.string.settings_battery), stringResource(R.string.settings_battery_summary),
                 trailing = { ExternalMark() },
@@ -299,6 +349,9 @@ fun SettingsScreen(
         PrefSection(stringResource(R.string.settings_section_notifications), accent = JobColor.ORANGE) {
             PrefSwitch(Icons.Filled.Notifications, stringResource(R.string.settings_notifications), stringResource(R.string.settings_notifications_summary), settings.notifyOnSync, help = { HelpButton(Helps.notifications) }) { v ->
                 store.updateSettings { it.copy(notifyOnSync = v) }
+            }
+            if (settings.notifyOnSync) PrefSwitch(Icons.Filled.Checklist, stringResource(R.string.settings_notify_wanted), stringResource(R.string.settings_notify_wanted_desc), settings.notifyWanted) { v ->
+                store.updateSettings { it.copy(notifyWanted = v) }
             }
             // Telegram, ntfy, Discord…: the same channels as Docker and Desktop (core's Notify).
             var channelsOpen by rememberSaveable { mutableStateOf(false) }
@@ -335,7 +388,7 @@ fun SettingsScreen(
                         Icon(if (howOpen) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null)
                     }
                     if (howOpen) {
-                        val how = stringResource(R.string.settings_automation_how)
+                        val how = stringResource(R.string.settings_automation_how) + " " + stringResource(R.string.settings_automation_how_group)
                         Text(how, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(how)) }, contentPadding = PaddingValues(horizontal = 0.dp)) {
                             Text(stringResource(R.string.settings_automation_copy))
@@ -480,7 +533,12 @@ fun SettingsScreen(
             // 1.18's (Features); one already set up stays here, to change or turn off.
             if (v2 || serverLocks != null) PrefRow(
                 Icons.Filled.Dns, stringResource(R.string.server_locks_title),
-                serverLocks?.address?.removePrefix("http://")?.removePrefix("https://") ?: stringResource(R.string.server_locks_desc),
+                serverLocks?.let { c ->
+                    val home = c.address.removePrefix("http://").removePrefix("https://")
+                    // The address that answered last, when there are two (nothing until one has).
+                    val via = com.xlollx.songport.sync.ServerLocks.via(com.xlollx.songport.platform.AndroidEnv.of(ctx))
+                    if (via == null) home else home + " · " + stringResource(if (via.second) R.string.account_via_away else R.string.account_via_home, via.first.removePrefix("http://").removePrefix("https://"))
+                } ?: stringResource(R.string.server_locks_desc),
                 trailing = { HelpButton(Helps.serverLocks) },
             ) { serverLocksOpen = true }
 
@@ -551,26 +609,12 @@ fun SettingsScreen(
             }
             if (settings.developerOptions) {
                 // "Nothing leaves your phone except…" made checkable: the hosts this app has talked to.
-                var connectionsOpen by rememberSaveable { mutableStateOf(false) }
-                var connectionsVersion by remember { mutableIntStateOf(0) }
-                PrefRow(Icons.Filled.NetworkCheck, stringResource(R.string.security_connections), stringResource(R.string.security_connections_desc), trailing = { ExpandMark(connectionsOpen) }) {
-                    connectionsOpen = !connectionsOpen
-                }
-                if (connectionsOpen) PrefBlock {
-                    val entries = remember(connectionsVersion) { com.xlollx.songport.net.HostLog.entries() }
-                    if (com.xlollx.songport.providers.BuiltIn.available) Text(stringResource(R.string.security_connections_web), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (entries.isEmpty()) Text(stringResource(R.string.security_connections_none), style = MaterialTheme.typography.bodySmall)
-                    entries.forEach { e ->
-                        Column {
-                            Text(e.host, style = MaterialTheme.typography.bodyMedium)
-                            Text(stringResource(R.string.security_connections_count, e.count, formatDate(e.lastAt)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    if (entries.isNotEmpty()) TextButton(onClick = { com.xlollx.songport.net.HostLog.clear(); connectionsVersion++ }, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text(stringResource(R.string.security_connections_clear))
-                    }
-                }
+                PrefRow(Icons.Filled.NetworkCheck, stringResource(R.string.security_connections), stringResource(R.string.security_connections_desc)) { onConnections() }
             }
+            // Start from scratch (Desktop's too): the last row of Advanced, after a list, a backup offer and a typed word.
+            var resetOpen by rememberSaveable { mutableStateOf(false) }
+            PrefRow(Icons.Filled.DeleteForever, stringResource(R.string.reset_title), stringResource(R.string.reset_row_summary), danger = true) { resetOpen = true }
+            if (resetOpen) StartFromScratchDialog(snackbar) { resetOpen = false }
         }
 
         // ---------------------------------------------------------------- Help
@@ -608,6 +652,7 @@ fun SettingsScreen(
                     Box(Modifier.testTag(stringResource(R.string.settings_about_series)).combinedClickable(onClick = { versionTap() }, onLongClick = { oliOpen = true })) { BrandMark(40.dp) }
                 },
                 chevron = false,
+                titleContent = { BrandWordmark(22.dp, modifier = Modifier.padding(vertical = 2.dp)) },
                 onClick = { versionTap() },
             )
             if (oliOpen) OliDialog { oliOpen = false }
@@ -625,6 +670,32 @@ fun SettingsScreen(
                     updates = v
                     com.xlollx.songport.update.AppUpdates.setEnabled(ctx, v); com.xlollx.songport.sync.Scheduler.applyUpdateCheck(ctx)
                     if (v) updatesScope.launch { com.xlollx.songport.update.AppUpdates.check(ctx, force = true) }
+                }
+                // The GitHub build installs the checked update itself (Wi-Fi, charging, never during a sync).
+                com.xlollx.songport.update.AppUpdates.autoInstallTexts(ctx)?.let { (title, summary) ->
+                    var auto by remember { mutableStateOf(com.xlollx.songport.update.AppUpdates.autoInstall(ctx)) }
+                    PrefSwitch(Icons.Filled.Upgrade, title, summary, auto && updates && updater == null, enabled = updates && updater == null) { v ->
+                        auto = v
+                        com.xlollx.songport.update.AppUpdates.setAutoInstall(ctx, v)
+                    }
+                    // Without Android's "Install unknown apps" for Trackhop the install by itself cannot happen: say so, checked again on return.
+                    if (auto && updates && updater == null) {
+                        var missing by remember { mutableStateOf(com.xlollx.songport.update.SelfUpdate.installPermissionMissing(ctx)) }
+                        val life = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+                        androidx.compose.runtime.DisposableEffect(life) {
+                            val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+                                if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) missing = com.xlollx.songport.update.SelfUpdate.installPermissionMissing(ctx)
+                            }
+                            life.addObserver(obs)
+                            onDispose { life.removeObserver(obs) }
+                        }
+                        if (missing) PrefBlock {
+                            Text(stringResource(R.string.self_update_permission), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = { com.xlollx.songport.update.SelfUpdate.openInstallSetting(ctx) }, contentPadding = PaddingValues(horizontal = 0.dp)) {
+                                Text(stringResource(R.string.self_update_allow))
+                            }
+                        }
+                    }
                 }
             }
             // The newest release's highlights, the sheet shown once after the update.

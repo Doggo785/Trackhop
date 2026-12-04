@@ -1,12 +1,10 @@
 ---
 bridge: false
 ---
-# Trackhop on a server (Docker, beta)
+# Trackhop on a server (Docker)
 
-> **Beta.** The server works for everyday use (it has run scheduled syncs for days) but is still
-> young: pages and settings can change between releases. Keep a copy of the data volume (or save the
-> set-up from *Tools › Backup & restore*) and [report](reporting-a-problem) what goes wrong. The
-> unofficial connectors below stay an alpha.
+> Keep a copy of the data volume (or save the set-up from *Tools › Backup & restore*) and
+> [report](reporting-a-problem) what goes wrong. The unofficial connectors below stay experimental.
 
 The same sync engine as the Android app, running on a home server, a NAS or a small VPS, with a
 web page to connect services, create syncs and see how they went. Scheduled syncs run there,
@@ -20,6 +18,7 @@ docker run -d --name trackhop \
   -v trackhop-data:/data \
   -e SONGPORT_URL=http://127.0.0.1:8080 \
   -e SONGPORT_PASSWORD=choose-one \
+  -e TZ=Europe/Rome \
   ghcr.io/xlollx/trackhop:latest
 ```
 
@@ -40,8 +39,18 @@ services:
     environment:
       SONGPORT_URL: http://127.0.0.1:8080
       SONGPORT_PASSWORD: choose-one
+      TZ: Europe/Rome
       # SONGPORT_LOCALE: it
+    # Docker keeps what Trackhop writes to its output too: without a limit that file grows for months.
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
 ```
+
+`TZ` is your time zone (its [tz name](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones),
+such as `Europe/Rome` or `America/New_York`): a sync set for 07:30 runs at 07:30 there, and the log
+shows your time. Without it the container runs on UTC.
 
 The same image is also on [Docker Hub](https://hub.docker.com/r/xlollx/trackhop) as `xlollx/trackhop`
 (`docker pull xlollx/trackhop`, the same `latest` and version tags), for tools and NAS app stores that
@@ -76,15 +85,26 @@ docker run -d --name trackhop … ghcr.io/xlollx/trackhop:latest   # the same co
 With Docker Compose: `docker compose pull && docker compose up -d`. The page's footer shows the
 version running, and the app version whose engine it uses.
 
+## Remove it
+
+`docker rm -f trackhop` removes the container, not your data: it is in the volume. To delete
+everything, remove the volume too (`docker volume rm trackhop-data`, the name from your `-v` or
+compose file; or the folder you mounted): syncs, sign-ins and files are gone for good, so download a
+backup first (Tools › Backup & restore). To empty it but keep running:
+`docker exec trackhop trackhop reset --yes` deletes the data and stops the container; start it again
+for an empty one.
+
 ## Settings
 
 | Variable | Default | What it does |
 |---|---|---|
 | `SONGPORT_URL` | `http://127.0.0.1:8080` | The address your browser uses to reach Trackhop. Sign-ins come back to `<SONGPORT_URL>/callback`. |
 | `SONGPORT_PASSWORD` | none | Asks for this password on every page. The browser also asks for a user name: any will do, unless `SONGPORT_USER` sets one. **Set it** whenever anyone else can reach the port. With `SONGPORT_MULTIUSER`, the admin's password. |
+| `SONGPORT_HOSTS` | none | Without `SONGPORT_PASSWORD`, the pages answer only to an IP address, `localhost`, a name without dots (`nas`) or a local one (`.local`, `.lan`, `.home.arpa`, `.internal`), and to the host of `SONGPORT_URL`: so a web page cannot reach them by pointing its own domain at your server. Other names you open Trackhop by, separated by commas (`music.example.org`). With a password every name works. |
 | `SONGPORT_USER` | none | The user name that goes with `SONGPORT_PASSWORD`: set, only this name signs in (otherwise any will do). With `SONGPORT_MULTIUSER`, the admin's name instead of `admin`. |
 | `SONGPORT_MULTIUSER` | off | `true`: [several people](#several-people-on-one-server), each with their own services and syncs, signing in with a user name and a password. Needs `SONGPORT_PASSWORD`. |
 | `SONGPORT_LOCALE` | English | Language of the texts that come from the engine: `it`, `de`, `fr`, `es`, `pt-BR`, `pl`, `ru`, `tr`, `zh`, `ja`, `ko`. |
+| `TZ` | `UTC` | Your time zone, such as `Europe/Rome`: the times of the scheduled syncs and of the log are in it. The schedules page shows the server's time. |
 | `SONGPORT_PORT` | `8080` | Port inside the container. |
 | `SONGPORT_DATA` | `/data` | Where everything is kept (the volume). |
 | `PUID`, `PGID` | the image's own user | The user and group that own the data folder and run Trackhop, for a folder that has to stay yours on a NAS (Unraid: `99` and `100`). Never `0`: Trackhop does not run as root. |
@@ -98,27 +118,41 @@ Everything lives in the `/data` volume: `store.json` (syncs, reports, match cach
 `tokens.json` (sign-ins, readable only by the container's user), `songport.log`, and `csv/` for
 playlist files. Back that folder up and you have backed up Trackhop.
 
+The folder must be writable by the user Trackhop runs as (`PUID`, or the image's own). A folder
+created by Docker for a bind mount is given to that user at the start; on a network share that
+refuses it (NFS, SMB) Trackhop starts anyway when it can write there, and otherwise says which
+`PUID`/`PGID` to set.
+
+**Going back a version** (`:2.3.0` → `:2.2.6`) is fine for the syncs themselves. Settings that only
+the newer version has are left at their defaults, and a version from 2.3 on keeps the newer file
+beside the data as `store.json.newer-…`; going forward again later reads it as before.
+
 ## Services
 
 | Service | On the server | What you need |
 |---|---|---|
 | Spotify | yes | Your own key from developer.spotify.com |
-| YouTube | yes | Your own Google OAuth client (with its secret): [step by step](youtube-google-key) |
+| YouTube | yes | Your own Google OAuth client (with its secret): [step by step](youtube-google-key), or [guided in Google Cloud Shell](https://console.cloud.google.com/?cloudshell=true&cloudshell_git_repo=https://github.com/xlollx/trackhop&cloudshell_tutorial=cloudshell/youtube-google-key.md&cloudshell_workspace=cloudshell) |
 | TIDAL | yes | Your own key from developer.tidal.com |
-| Deezer | yes (beta) | Your own app, and an `https` address |
-| Navidrome / Subsonic, Jellyfin, Emby (beta), Plex | yes | The server's address and your login |
-| Koel (beta) | yes | The server's address, your Koel email and the Subsonic API key from your Koel profile (*Profile › Subsonic*), not your Koel password |
+| iBroadcast (preview) | yes | Your own app (*Apps › developer* on media.ibroadcast.com): its client ID, with the redirect shown in the page. Nothing is shared, no secret is kept |
+| Deezer | yes (preview) | Your own app, and an `https` address |
+| Navidrome / Subsonic, Jellyfin, Emby (preview), Plex | yes | The server's address and your login |
+| Koel (preview) | yes | The server's address, your Koel email and the Subsonic API key from your Koel profile (*Profile › Subsonic*), not your Koel password |
+| Funkwhale (preview) | yes | The pod's address, your username and the Subsonic password from *Settings › Subsonic*, not your account password |
+| Synology Audio Station (experimental) | yes | Your NAS address with the DSM port and your DSM login; no 2-step verification on that account. [More](synology-audio-station) |
 | Last.fm | yes, as a source; Loved tracks also as a target | Your user name; to love tracks, your password once (only the session Last.fm gives back is kept) and `LASTFM_SHARED_SECRET` |
 | ListenBrainz | yes, as a source | Your user name |
 | SoundCloud | yes, as a source (unofficial) | Nothing: pick it as the source of a new sync and paste a public set or likes link. [More](soundcloud) |
 | NetEase Cloud Music, QQ Music, Anghami | yes, as sources (unofficial) | Nothing: pick one as the source of a new sync and paste a public playlist link. [More](netease-qq-music) |
 | JioSaavn | yes, as a source (unofficial) | Nothing: pick it as the source of a new sync and paste a public playlist, album or song link |
-| Gaana | yes (unofficial, alpha) | Paste the session of a browser signed in to gaana.com, see [below](#gaana-unofficial); or nothing: pick **Gaana (public links, unofficial)** as the source and paste a public playlist link. [More](gaana) |
+| Gaana | yes (unofficial, experimental) | Paste the session of a browser signed in to gaana.com, see [below](#gaana-unofficial); or nothing: pick **Gaana (public links, unofficial)** as the source and paste a public playlist link. [More](gaana) |
+| Audiomack | yes (unofficial, experimental) | The `otoken` and `osecret` cookies of a browser signed in to audiomack.com, see [below](#audiomack-unofficial) |
 | CSV files | yes | Put them in `csv/` inside the data volume |
-| YouTube Music | yes (unofficial, alpha) | The cookies of a browser where you are signed in: [see below](#youtube-music-unofficial) |
-| Spotify (web) | yes (unofficial, alpha) | The `sp_dc` cookie of a browser where you are signed in: [see below](#spotify-and-deezer-without-a-key-unofficial) |
-| Deezer (web) | yes (unofficial, alpha) | The `arl` cookie of a browser where you are signed in: [see below](#spotify-and-deezer-without-a-key-unofficial) |
-| LiveOne, Anghami, Qobuz (web) | yes (unofficial, beta) | A session copied from a browser where you are signed in: [LiveOne](#liveone-unofficial), [Anghami](#anghami-unofficial), [Qobuz](#qobuz-unofficial) |
+| YouTube Music | yes (unofficial, experimental) | The cookies of a browser where you are signed in: [see below](#youtube-music-unofficial) |
+| Spotify (web) | yes (unofficial, experimental) | The `sp_dc` cookie of a browser where you are signed in: [see below](#spotify-and-deezer-without-a-key-unofficial) |
+| Deezer (web) | yes (unofficial) | The `arl` cookie of a browser where you are signed in: [see below](#spotify-and-deezer-without-a-key-unofficial) |
+| LiveOne, Qobuz (web) | yes (unofficial) | A session copied from a browser where you are signed in: [LiveOne](#liveone-unofficial), [Qobuz](#qobuz-unofficial) |
+| Anghami (web) | yes (unofficial, preview) | A session copied from a browser where you are signed in: [Anghami](#anghami-unofficial) |
 | Amazon Music, Apple Music | no | See below |
 
 **Why not all of them.** The other quick routes (Amazon Music, Apple Music without a key) work by
@@ -165,7 +199,7 @@ Quick Connect is off on the server, the page says so (an administrator turns it 
 The server talks to music.youtube.com the way the app's built-in YouTube Music connector does,
 through the web player's own endpoints, signed in with the cookies of a browser where you are
 signed in. It is **not an official API**: Google can change it or block it at any time, and it is
-an **alpha** on the server.
+**experimental** on the server.
 
 **Copy the cookies** (a desktop browser, Chrome, Edge or Firefox):
 
@@ -176,7 +210,7 @@ an **alpha** on the server.
    request to `music.youtube.com` will do).
 4. Under **Headers**, then **Request Headers**, find `cookie:`, right-click its value and copy it
    (in Firefox: *Raw* view, then select the value).
-5. In Trackhop, **Services**, **YouTube Music (unofficial, alpha)**, paste it in *Cookies* and press
+5. In Trackhop, **Services**, **YouTube Music (unofficial, experimental)**, paste it in *Cookies* and press
    **Connect**. The page checks them with one call before saving.
 6. If your playlists live on a **brand account** (a channel of its own under the same Google
    account), pick it under **Channel** on the same page once connected: the list shows the
@@ -228,7 +262,7 @@ address that computer's browser uses.
 *Spotify (web)* and *Deezer (web)* talk to the web players' own backends, as the app's connectors of
 the same name do, signed in with the cookies of a browser where you are signed in. **Not an
 official API**: against the services' terms, they can stop working when the players change, and
-they are an **alpha** on the server.
+they are **experimental** on the server.
 
 **Copy the cookie** (a desktop browser): sign in on [open.spotify.com](https://open.spotify.com)
 or [deezer.com](https://www.deezer.com), open the developer tools (<kbd>F12</kbd>), then
@@ -253,7 +287,7 @@ Paste fresh ones then.
 ## LiveOne (unofficial)
 
 LiveOne (formerly Slacker Radio) has no public API: Trackhop goes through liveone.com's own web
-player, unofficial and alpha, like the web connectors above. No developer key.
+player, unofficial and experimental, like the web connectors above. No developer key.
 
 1. In a desktop browser, sign in to [liveone.com](https://www.liveone.com).
 2. Open the developer tools (F12), then **Application** (**Storage** in Firefox) › **Local storage** ›
@@ -270,7 +304,7 @@ plan), removing songs, and stations as a radio source (LiveOne plays them only i
 ## Anghami (unofficial)
 
 Anghami has no public API: Trackhop goes through play.anghami.com's own web player, unofficial and
-alpha, like the web connectors above. No developer key. (Public playlist links work without any of
+experimental, like the web connectors above. No developer key. (Public playlist links work without any of
 this: paste them as the source of a sync.)
 
 1. In a desktop browser, sign in to [play.anghami.com](https://play.anghami.com).
@@ -287,7 +321,7 @@ rename, delete); search.
 ## Qobuz (unofficial)
 
 Qobuz gives its API only to approved partners: Trackhop goes through play.qobuz.com's own web
-player, unofficial and alpha, like the web connectors above. No developer key.
+player, unofficial and experimental, like the web connectors above. No developer key.
 
 1. In a desktop browser, sign in to [play.qobuz.com](https://play.qobuz.com).
 2. Open the developer tools (F12), then **Network**; type `api.json` in the filter and open your playlists.
@@ -303,7 +337,7 @@ create, rename, public or private, delete); search, by ISRC first.
 ## Gaana (unofficial)
 
 Gaana has no interface for other apps: Trackhop goes through gaana.com's own website, unofficial and
-alpha, like the web connectors above. No developer key.
+experimental, like the web connectors above. No developer key.
 
 1. In a desktop browser, sign in to [gaana.com](https://gaana.com).
 2. Open the developer tools (F12), then **Network**; type `token=` in the filter and open your library.
@@ -316,6 +350,25 @@ browser, and it is as good as your password, so keep it to yourself.
 
 What works: your playlists and your favourite songs, as a source and as a target (add, remove,
 create, rename, delete); search, where a song with the same ISRC is the match. [More](gaana)
+
+## Audiomack (unofficial)
+
+Audiomack has no public API (its support says so): Trackhop goes through audiomack.com's own website,
+unofficial and experimental, against Audiomack's terms and liable to stop working when the site changes. No
+developer key: the values the site signs its requests with are read from the site's own scripts when
+needed, never stored in Trackhop.
+
+1. In a desktop browser, sign in to [audiomack.com](https://audiomack.com).
+2. Open the developer tools (F12), then **Application** (**Storage** in Firefox) › **Cookies** › `https://audiomack.com`.
+3. Copy the `otoken` and `osecret` cookies as `otoken=…; osecret=…`.
+4. In Trackhop, **Services › Add › Audiomack (web)**, paste them and press **Connect**.
+
+They are as good as your password: keep them to yourself. When the session ends Trackhop says to sign
+in again: paste fresh ones.
+
+What works: your playlists and your favourites (as liked songs), as a source and as a target (add,
+remove, create, delete); search, matched by title, artist and length (Audiomack's search gives no
+ISRC). No reordering and no renaming.
 
 ## Multi syncs
 
@@ -430,6 +483,10 @@ Nobody sees the others'. Add `SONGPORT_MULTIUSER`:
   (without `--user`, the admin's). The API's token is per person too (Tools › API), and says whose
   Trackhop answers.
 - **Backups to a folder**: each person picks a folder of their own, such as `/backups/anna`.
+- **Addresses the server calls for someone**: the people you add make the server call the addresses
+  they give (their Jellyfin or Navidrome, a webhook, a radio stream), from your network. The server's
+  own address (`localhost`, `127.0.0.1`) and link-local ones (`169.254.…`, a cloud's metadata) are
+  refused to everyone but the admin; the rest of your network is not: add only people you trust.
 - Each person's Trackhop takes some memory of its own: fine for a household, not meant for strangers
   sharing one server.
 
@@ -450,7 +507,7 @@ The same image, installed from the app store of your server's system:
   *Deploy*. Dokploy makes a password for you: it is `SONGPORT_PASSWORD` in the service's
   *Environment* tab. Turn on HTTPS for its domain before signing in.
 
-## On Azure (beta)
+## On Azure
 
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fxlollx%2FTrackhop%2Fmain%2Fpackaging%2Fazure%2Fazuredeploy.json)
 
@@ -462,7 +519,7 @@ It is billed to your Azure subscription: about $5 a month in most regions when i
 From a datacenter, use the official connectors: the unofficial ones are blocked more often.
 Details: [packaging/azure](https://github.com/xlollx/Trackhop/tree/main/packaging/azure).
 
-## On Render or Railway (beta)
+## On Render or Railway
 
 Two more ways to have Trackhop online without a server, in your own account and billed by the
 provider:
@@ -479,8 +536,28 @@ As on Azure, the official connectors work best from a datacenter.
 ## Behind a reverse proxy
 
 Point the proxy at port 8080 and set `SONGPORT_URL` to the public `https://` address. Trackhop
-needs nothing else: no websockets, no special headers. `/health` answers `ok` without a password,
-for health checks.
+needs nothing else: no websockets. `/health` answers `ok` without a password, for health checks.
+
+Wrong passwords make the client that sent them wait, longer each time (a few seconds, up to 15
+minutes). Many of them for one account, from anywhere, make new clients wait up to a minute too;
+where you signed in before is never kept waiting. Behind a proxy that client is the one the proxy names in
+`X-Forwarded-For` (or `X-Real-IP`): Caddy and Traefik send it by themselves; with nginx add
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. Trackhop believes that header only
+from a proxy on the same machine or a private network. Without it, everyone comes from the proxy's
+address and shares one client's wait. The same wrong password sent again and again (an old bookmark, a
+monitor with a stale password) counts once.
+
+A browser that signed in once is remembered for 30 days (a cookie only your password can make): its
+own tries count apart from everyone else's. So where every visitor arrives from one address and there
+is no proxy to tell them apart (Docker Desktop on Windows or macOS, rootless Docker or Podman with the
+port open), a bot guessing passwords does not lock you out of a browser you have used before. A new
+browser still shares the wait with the bot: sign in from one you used before, or put a reverse proxy in front.
+
+### Under a sub-path
+
+To serve Trackhop at `https://host/trackhop/`, set `SONGPORT_URL=https://host/trackhop`. Links,
+forms and redirects then carry `/trackhop`, and the sign-in callback is
+`https://host/trackhop/callback`. The proxy may strip the prefix or keep it: both work.
 
 ## On your phone, as an app
 
@@ -522,6 +599,15 @@ leave the home-screen app and not come back to it.
   the [command line](cli) (`trackhop crowded`, `trackhop spread`).
 - The log is in the page, in `docker logs trackhop` (or the name you gave the container), and in
   `songport.log`.
+- The times are the container's time zone: set `TZ` ([Start it](#start-it)), or a sync set for 07:30
+  runs at 07:30 UTC.
+- A sync running for more than 6 hours that has not moved for half an hour is reported in the log
+  and on the Notifications page, with its page to stop it: it is never stopped by itself. Two run
+  at a time, so the others would wait behind it.
+- **Backups** keep every version (Tools › Full backup): with daily backups and many playlists the
+  files add up over a year. Delete the old dated copies you no longer want on the **File playlists**
+  page, and then from the backup folder if you set one (a copy is made again while the file is still
+  in File playlists).
 - **Asking for help**: `GET /api/v1/diagnostics` (or `trackhop diagnostics`) gives the same report
   as the app's Log page: version, system, services, syncs, the last runs and the log since a time
   (`?since=24h`), without tokens, cookies, e-mail addresses, your servers' addresses or your user
@@ -536,7 +622,7 @@ leave the home-screen app and not come back to it.
 The page's **Tools** are the app's: Export a playlist, File playlists (upload any format, download
 CSV, M3U, XSPF, JSPF or text), **Full backup** (by hand, daily or weekly, optionally copied to a
 folder: mount one, for example `-v /mnt/nas/trackhop:/backups`, and enter `/backups`),
-**Duplicates**, **Unplayable tracks**, **MusicBrainz tags** (the songs on your Navidrome, Jellyfin, Emby or Plex server without them), **[Missing on my server](self-hosted-playlist-sync#missing-on-my-server)** (the tracks of your playlists your own server lacks, to tick and download), **AI playlists** and, on Docker only, **[Lyrics](#lyrics)**. Long runs go on in the background: their
+**Duplicates**, **Unplayable tracks**, **MusicBrainz tags** (the songs on your Navidrome, Jellyfin, Emby or Plex server without them), **[Missing on my server](self-hosted-playlist-sync#missing-on-my-server)** (the tracks of your playlists your own server lacks, to tick and download, or kept up to date in a [folder](missing-on-my-server#save-the-list-to-a-folder-by-itself) you mount as a volume, such as `-v /srv/music-lists:/lists`), **AI playlists** and, on Docker only, **[Lyrics](#lyrics)**. Long runs go on in the background: their
 page refreshes until the result, and you can leave it.
 
 Since 2.2 the app's other tools are here too: **To fix** (every song your syncs could not find or
@@ -551,6 +637,13 @@ source's order), the weekly check for **Unplayable tracks**, **Library scan**, *
 playlists** (joining one as a member) and, on a playlist's page, a new playlist from it (copy,
 merge, split, sort, shuffle), its universal link and its cover. The Services page has a search and
 the app's filters, and each connected service a **Test the connection** button.
+
+**Settings › Blocklist** keeps artists and songs out of every playlist Trackhop fills: a sync, a
+Discover playlist, a radio, a generated playlist (`trackhop blocklist add "Artist"` or
+`"Artist - Title"`; the same list as the app's). Songs already there stay, and each run says how
+many it left out. A sync's matching choices also have **Only that version** next to the explicit
+ones: with "Prefer the clean version" it adds only clean versions, and a song the destination has
+only as explicit is skipped and named in the run (`--explicit-only` in `trackhop edit`).
 
 ## Lyrics
 
@@ -676,7 +769,8 @@ found.
 A short message on your phone or in a chat when a sync ends with something to know: in
 **Settings › Notifications**, add as many channels as you like, each with its own events (a sync
 added or removed tracks, a sync failed or a sign-in expired, tracks to review, removals waiting for
-your confirmation, a weekly [New releases](new-releases) sync found new music of your artists), and
+your confirmation, a weekly [New releases](new-releases) sync found new music of your artists, a scheduled
+sync went ahead without a copy of its destination), and
 try it with **Send test**. The Android app has the same channels, in *Settings › Notification
 channels*: there their keys are kept encrypted on the phone and never exported either. The message says the sync's name, `+added
 −removed` and the error's first line: never your tokens or your server's address. Sending happens
@@ -717,7 +811,7 @@ notifications. Turn it on in **Tools › API**: make a token (shown once; only i
 it as `Authorization: Bearer <token>`. It is separate from the page's password; on Trackhop Desktop
 only the computer itself can reach it. From a terminal or a script, the [`trackhop` command](cli)
 does the same with less typing: `docker exec trackhop trackhop run --all`, no token needed inside
-the container. The same token lets an AI assistant use Trackhop at `/mcp` (Model Context Protocol): [how](cli#with-an-ai-assistant-mcp).
+the container. [Recipes](api-recipes) has ready-to-copy scripts for common jobs. The same token lets an AI assistant use Trackhop at `/mcp` (Model Context Protocol): [how](cli#with-an-ai-assistant-mcp).
 
 Every call is also described in `GET /api/v1/openapi.json` (OpenAPI 3, no token needed: it holds
 nothing of yours), for the tools that read one, such as Postman or a generated client. Ids in paths
@@ -751,7 +845,7 @@ are the ones the lists give: a sync's `id`, a run's `id`, a service's `id` (`spo
 | `PATCH /api/v1/labels/{label}` | Rename a label or give it another colour: its syncs follow. |
 | `DELETE /api/v1/labels/{label}` | Delete a label: its syncs keep their colour, without the name. |
 | `GET /api/v1/syncs/{sync}` | One sync and its last runs. `fresh` says whether its source is as it was at the last run (`current`, `changed`, `unknown`; `null` until checked, in the background); `?fresh=check` looks it up now. |
-| `PATCH /api/v1/syncs/{sync}` | Change a sync: any of name, enabled, schedule, every, at, days, changes, follows, color, label, tags, favorite, twoWay, twoWayRemovals; `policy` (how close a match must be: `{"strictness": "lenient" \| "normal" \| "strict", "explicit": "clean" \| "either" \| "explicit", "sameAlbum", "studioOnly"}`) and `keepOrder` (the destination keeps the source's order). |
+| `PATCH /api/v1/syncs/{sync}` | Change a sync: any of name, enabled, schedule, every, at, days, changes, follows, color, label, tags, favorite, twoWay, twoWayRemovals; `policy` (how close a match must be: `{"strictness": "lenient" \| "normal" \| "strict", "explicit": "clean" \| "either" \| "explicit", "explicitOnly", "sameAlbum", "studioOnly"}`; `explicitOnly` makes the explicit choice a rule: only that version, a song the destination has only the other way is skipped and listed in the run's `noVersionTracks`) and `keepOrder` (the destination keeps the source's order). |
 | `DELETE /api/v1/syncs/{sync}` | Delete a sync (the playlists stay as they are); the other half of a two-way pair goes with it. |
 | `POST /api/v1/syncs/{sync}/run` | Start a sync now; anyway=true after a run held back by the target's size check; `{"confirmRemovals": true}` lets this run make the removals a run holds back. |
 | `POST /api/v1/syncs/{sync}/stop` | Stop a running sync. |
@@ -766,12 +860,15 @@ are the ones the lists give: a sync's `id`, a run's `id`, a service's `id` (`spo
 | `POST /api/v1/syncs/{sync}/decisions` | Bring in review choices made elsewhere: `{"decisions": [{"source": "<id>", "kind": "ignore" \| "match" \| "keep", "track": "<id>", "at": 1731234567890}]}`; the newest choice of each track wins, and the answer lists them all. |
 | `GET /api/v1/syncs/crowded` | Whether many syncs reach one service at about the same time: the service, the time, the syncs, `dismissed` (the page's *Got it*) and `canSpread`. |
 | `POST /api/v1/syncs/spread` | New times for those syncs (`changes`: `from`, `to`): only shown, saved with `?apply=true` (or `{"apply": true}`). |
-| `POST /api/v1/syncs/bulk` | Change several syncs at once, as **Select › Edit…** on the page: `{"syncs": ["<id>"], "schedule"?: "<saved schedule>" \| "every"?: 360, "at"?, "label"? (null takes it off), "changes"?: "add" \| "mirror", "enabled"?}`. Both halves of a two-way pair and all of a multi sync follow; two-way syncs and archives keep their own removals. |
+| `POST /api/v1/syncs/bulk` | Change several syncs at once, as **Select › Edit…** on the page: `{"syncs": ["<id>"], "schedule"?: "<saved schedule>" \| "every"?: 360, "at"?, "label"? (null takes it off), "changes"?: "add" \| "mirror", "ratings"?: "off" \| "own" \| "all", "keepOrder"?, "renews"?, "strictness"?: "loose" \| "normal" \| "strict", "explicit"?: "either" \| "explicit" \| "clean", "sameAlbum"?, "studioOnly"?, "artistsDiffer"?, "enabled"?}`. Both halves of a two-way pair and all of a multi sync follow; two-way syncs and archives keep their own removals. |
 | `GET /api/v1/schedules` | The saved schedules (**Settings › Schedules**): `id`, `name`, `timing`, `every`, `at`, `days`, the `syncs` that follow each, `nextRun`. A sync follows one with `"savedSchedule"` in `PATCH /api/v1/syncs/{sync}` (its id or name; `null` gives it its own timing again). |
 | `POST /api/v1/schedules` | Save a schedule: `{"name"?, "every": 1440, "at"?: "07:30", "days"?: [6, 7]}` (it must run by itself: 60 to 10080 minutes). |
 | `GET /api/v1/schedules/{schedule}` | One saved schedule, by its id or name. |
 | `PATCH /api/v1/schedules/{schedule}` | Change it: every sync that follows it takes the new timing at once. |
 | `DELETE /api/v1/schedules/{schedule}` | Delete it: its syncs keep running at the same times, as their own timing. |
+| `GET /api/v1/blocklist` | The blocklist (**Settings › Blocklist**): artists and songs never added anywhere, by a sync, a Discover playlist, a radio or a generated playlist. `count` and `entries`: `n`, `kind` (`artist` or `song`), `artist`, `title`, `line`, `added`. Songs already on a playlist stay; a run's `blocked` says how many it left out. |
+| `POST /api/v1/blocklist` | Block an artist (all their songs, as a guest too) or one song: `{"artist", "title"?}` or `{"lines": ["Artist", "Artist - Title"]}`. Answers `added` and the list. |
+| `DELETE /api/v1/blocklist/{entry}` | Take an entry off: its number (`n`) or its line (`Artist` or `Artist - Title`). |
 
 **Multi syncs**
 
@@ -833,12 +930,18 @@ multi sync whole.
 | `POST /api/v1/plex/{account}/playlists/{playlist}/copy` | Copy a Plex playlist into a user's library on the same server: `{"user": "<id>"}`. |
 | `GET /api/v1/convert` | A track on another service: track is "Artist - Title" or a link, to the service's id. |
 | `POST /api/v1/convert` | Several tracks on another service. |
+| `GET /api/v1/matches/export` | The saved matches as a CSV file, streamed row by row (`kind=` all, chosen, automatic, not_found or ignored; `to=` a target service; `q=` words of a song or artist). Columns: kind, source_service, source_id, source_title, source_artist, target_service, target_id, target_title, target_artist, decided_at. |
 | `DELETE /api/v1/matches?to=` | Forget every saved match to one service (`to=` its id, e.g. `subsonic`), for a library scanned anew or imported again: the next syncs search those songs again. Songs ignored there stay ignored. |
 | `POST /api/v1/tracks/link` | A song's link from any service, on one of yours: `{"link", "service", "playlist"?, "choice"?}`. Answers `source` (the song the link is about), `exact` (the same recording there, where song.link knows it), `candidates` (with their `score` in %) and `best`; with `playlist` (one of yours) the best, or `choice` (a candidate's id), is added: `added`. |
 | `GET /api/v1/wanted` | Missing on my server: the tracks your syncs to your own server (Navidrome, Jellyfin, Emby, Plex, Lyrion, Mopidy) could not find, each once, with artist, title, album, length, ISRC, MusicBrainz id (when your syncs' lookups found it), the syncs that miss it and when it was first seen. `?format=json` (default), `csv`, `m3u`, `text` or `lidarr`; `group=album`, `all=true` (with the ticked ones), `sync=`, `service=`, `since=7d` (or `24h`, `2026-11-01`). `scope=all` lists instead the tracks not found by every sync, on any service, and `on=spotify` keeps those missing on one service. |
 | `GET /api/v1/releases` | New releases: the albums, EPs and singles the artists of a playlist released lately (Deezer and MusicBrainz, no account). `?service=spotify&playlist=<id>` (or `playlist=spotify:<id>`), `days=30` (1 to 365), `upcoming=true` adds what is announced, `artists=50` (up to 100), `tracks=true` adds the songs. Each artist is cached a day; a first search takes about a second per artist. The answer's `source` is the source of a weekly "New releases" sync: `POST /api/v1/syncs` with it, `"schedule": "weekly"`, `"changes": "archive"`. |
 | `POST /api/v1/wanted/file-playlist` | Saves the same list (`{"name": "Not found on Spotify", "scope": "all", "on": "spotify"}`, plus `sync`, `service`, `since`) as a new File playlist, to sync on to any service. |
 | `POST /api/v1/wanted/got` | Tick entries as got (`{"ids": ["…"]}`; `"got": false` puts them back). |
+| `POST /api/v1/wanted/import` | The app's own missing list (`{"tracks": [{"title", "artists", "album"?, "durationMs"?, "isrc"?}], "device"?}`, up to 5000 tracks, 2 MB): joins the list, tagged `app`; each send replaces that device's previous one. |
+| `POST /api/v1/device-logs` | The app's own log (`{"device": "a1b2c3d4", "name"?, "trigger"?: "manual" or "failed-sync", "log": "…"}`, up to 1 MB), already cleaned of tokens, e-mails and addresses: kept per device (the last 20, for the days chosen on Tools › Device logs, 14 by default), never sent anywhere. |
+| `GET /api/v1/device-logs` | The devices that sent logs: `device`, `name`, `last` (epoch ms), `count`, `bytes`; and `days` kept. |
+| `GET /api/v1/device-logs/{device}` | One device's logs (`at`, `trigger`, `size`); `?at=<time>` gives that log as text. |
+| `DELETE /api/v1/device-logs/{device}` | Deletes a device's logs, or one with `?at=<time>`. |
 | `GET /api/v1/concerts` | Concerts of a playlist's artists: `?service=spotify&playlist=<id or name>&country=IT`. The upcoming dates (date, time, city, venue, country, link, source) of the artists the playlist holds most, from Ticketmaster (your key in Settings, or `TICKETMASTER_API_KEY`) and MusicBrainz, a date both know once; artists without dates get search links; `notes` (the day's Ticketmaster limit reached, coverage) and `attribution` to show with them. Asked only on this call; answers kept a day per artist and country. `artists=` (names separated by commas) looks up only those, all of them. |
 | `GET /api/v1/setlists` | Setlists of a playlist's artists: `?service=spotify&playlist=<id or name>`. The latest setlist.fm setlists (up to 5 each) of the artists the playlist holds most: date, venue, city, country, tour, `url` (its setlist.fm page), `songs` (title, `coverOf`, `tape`, `encore`) and `tracks` ("Artist - Title", tapes left out, ready for a playlist). Needs a setlist.fm key (Settings, or `SETLISTFM_API_KEY`); `notes` (the day's limit reached…) and `attribution` to show with them. Asked only on this call; answers kept a week per artist. `?link=` a setlist.fm link gives that concert alone (`setlist`, `tracks`). `artists=` (names separated by commas) looks up only those, all of them. |
 | `GET /api/v1/transfers` | Recent transfers: the File playlists sent once to a service (a setlist, a pasted list), newest first, for a week: `name`, `created`, `target`, `running`, `result` (`added`, `alreadyThere`, `notFound`, `toReview`, `runId` for `GET /api/v1/runs/{run}/review`). |
@@ -846,8 +949,17 @@ multi sync whole.
 | `POST /api/v1/transfers` | Send a File playlist once to a service, as a new playlist there: `{"file": "<File playlist>", "to": "<service>", "name"?}`. Not a sync. |
 | `GET /api/v1/transfers/{transfer}` | One recent transfer. |
 | `DELETE /api/v1/transfers/{transfer}` | Take it off the list; the playlist it made stays. |
+| `GET /api/v1/copies` | Copies before big syncs: before a sync that adds or removes 100 songs or more (`bigChanges`), the first run of a new multi sync or several syncs made at once (a transfer of many playlists), the destination's playlists and library are saved as they were, in one dated file. `keep` (copies kept for each service, `0`: none) and `copies`, newest first: `id`, `service`, `serviceName`, `takenAt`, `reason` (the sync), `lists`, `tracks`, `unread`. A copy that cannot be made stops a run started by hand before it writes anything; `POST /api/v1/syncs/{sync}/run?anyway=true` goes ahead without one. A scheduled run goes ahead without it and says so: `copyWarning` in its result (and in the `sync.finished` webhook), a line on the Notifications page, and the channels that want it. |
+| `PATCH /api/v1/copies` | How many copies of each service are kept: `{"keep": 5}` (0, 3, 5 or 10; 0 turns the copies off). |
+| `GET /api/v1/copies/{copy}` | A copy compared with the service as it is now: what a restore would do, list by list (`id`, `name`, `action`: `add_missing`, `recreate`, `copy` or `same`, `tracks`, `newName` for a copy). |
+| `DELETE /api/v1/copies/{copy}` | Delete a copy. |
+| `POST /api/v1/copies/{copy}/restore` | Restore a copy, as a background task (`GET /api/v1/tasks/{task}`): only additions. Missing liked songs, albums and artists are added back; a playlist gone or changed since is made again, private, with the copy's songs in its order. Nothing is removed. `{"lists"?: ["<id>"]}` restores only those. CLI: `trackhop copies`, `copies show`, `copies restore`, `copies rm`, `copies keep`. |
 | `GET /api/v1/records` | Records and merch of a playlist's artists: `?service=spotify&playlist=<id or name>&currency=EUR`. For each artist their CDs, vinyl and cassettes on Discogs (title, year, formats, link; with your Discogs token in Settings, `forSale`, `lowestPrice`, `currency`, `sellUrl`), the records (`shopRecords`, with their `format`) and the other merch (`merch`) on sale in their own shops (Shopify, Bandcamp, WooCommerce, Big Cartel, Squarespace or the shop pages of their own site), their official site, shop, Bandcamp and social pages from MusicBrainz, and shop searches. `&kind=records` leaves the merch out, `&kind=merch` leaves Discogs and the shops' records out. Plain links; `records` is `null` when Discogs was not asked (`slowedDown`); show `attribution` with them. `artists=` (names separated by commas) looks up only those, all of them. |
 | `GET /api/v1/records/mine` | My records, with your Discogs token: `?kind=collection` (the default: `items` and the collection's `value`) or `wantlist` (`items` and their `markets`: `forSale`, `lowest`, `currency`). As last read; `refresh=true` reads Discogs again. |
+| `GET /api/v1/records/search` | Find a record on Discogs to add: `?q=` artist and title, or a barcode (8 to 14 digits). `release`, `title`, `artist`, `year`, `formats`, `url`, `thumb`. |
+| `POST /api/v1/records/mine` | Add a record: `{"kind": "wantlist" or "collection", "release": 1362037}` (from the search). To the collection it goes in Uncategorized, a second copy if you have it already. |
+| `POST /api/v1/records/mine/bought` | A wanted record bought: `{"release"}` puts it in the collection, then takes it off the wantlist. |
+| `POST /api/v1/records/mine/remove` | Take records off a list: `{"kind", "confirm": true, "items": [{"release", "instance", "folder"}]}` (up to 100; a collection's copy is named by its `instance` and `folder`, as `GET /records/mine` shows them; the wantlist's by `release`). Without `"confirm": true` nothing is removed. Only the items named come off: another copy of the same record stays. CLI: `trackhop my-records search`, `add`, `bought`, `remove ... --yes`. |
 | `GET /api/v1/venues` | The venues you follow and your city; `?nights=true` adds their dates of the coming weeks (`date`, `artist`, `venue`, `city`, `url`). |
 | `GET /api/v1/venues/search` | Find a venue to follow: `?q=` its name, `country=` a two-letter code. |
 | `POST /api/v1/venues` | Follow a venue, as the search found it: `{"id", "name", "city"?, "country"?}`. |
@@ -929,6 +1041,7 @@ also reads the tour dates on Spotify's artist pages when you have **Spotify (web
 |---|---|
 | `GET /api/v1/backup` | The full backup: running, last run, schedule. |
 | `POST /api/v1/backup` | Back up every playlist now (a background task). |
+| `POST /api/v1/reset` | Start from scratch: deletes everything in the data folder and stops Trackhop. Only from the same computer (`127.0.0.1`, not through a proxy; in the container: `docker exec`), on a Trackhop for one person. Body `{"confirm": "RESET"}`. Save `GET /api/v1/config` first. |
 | `GET /api/v1/config` | The whole set-up as a .trackhop file; history=true with the runs. |
 | `POST /api/v1/config` | Bring a .trackhop file back in (the body); dryRun=true only says what it holds. An encrypted file needs its password in the `X-Backup-Password` header (never in the address), or, for a password with characters outside ASCII, the Base64 of its UTF-8 bytes in `X-Backup-Password-Base64`; replacesDevice=true keeps its scheduled syncs on, replaceSignIns=true replaces the sign-ins already here. |
 | `POST /api/v1/config/encrypted` | The whole set-up with its sign-ins (tokens, client secrets, pasted web cookies) as an encrypted .trackhop file, locked with the `password` of the JSON body (at least 10 characters; lost, nobody can open the file). |
@@ -938,7 +1051,7 @@ also reads the tour dates on Spotify's artist pages when you have **Spotify (web
 | Call | What it does |
 |---|---|
 | `GET /api/v1/settings` | The settings the page offers. |
-| `PATCH /api/v1/settings` | Change settings: theme, backupSchedule, backupFolder, updatesCheck. |
+| `PATCH /api/v1/settings` | Change settings: theme, backupSchedule, backupFolder, wantedFolder, wantedFolderFormats, wantedFolderPerSync, updatesCheck. |
 
 **Notifications**
 
@@ -991,6 +1104,11 @@ calls of its own group and nothing else here. [More](#shared-playlists-on-this-s
 | `GET /api/v1/lyrics` | Lyrics for the music folder (Docker, admin): state and last run. |
 | `POST /api/v1/lyrics` | Looks for lyrics now (202, with a task id): `?folder=Queen/Jazz` for one folder, `&synced=true` for synced lyrics only, `&retry=true` to ask again for the ones not found. [Lyrics](#lyrics) |
 `GET /health` answers `ok` with no token: for Docker's health check, Uptime Kuma or a reverse proxy.
+It answers `503` when the scheduler has not run for several minutes (the pages work, but scheduled
+syncs would not start until a restart). The image has a `HEALTHCHECK` that calls it once a minute,
+so `docker ps`, Portainer and Unraid show such a container as *unhealthy*; an `autoheal` container
+or your monitor can restart it. Out of memory, the server ends and Docker's restart policy starts
+it again.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/syncs
@@ -1059,7 +1177,7 @@ events there as JSON: `sync.finished` (the sync, and the run with its added and 
 and `backup.finished` (services, failures) unless you choose otherwise; `sync.started`,
 `sync.failed` (a failed run sends both `sync.finished` and `sync.failed`) and `wanted.added` (a run
 to your own server found tracks missing there for the first time: `sync`, `count`, `tracks` as
-`GET /api/v1/wanted` gives them) when you tick them. With a
+`GET /api/v1/wanted` gives them) and `multi.finished` (a multi sync's run ended: `multi` with its id and name, and the totals `ran`, `failed`, `added`, `removed`, `notFound`, `ok`) when you tick them. With a
 secret, `X-Trackhop-Signature: sha256=<hex>` is the HMAC-SHA256 of the body. In Home Assistant, a
 *Webhook* trigger with that address starts an automation (a notification when tracks were not
 found, say); a `rest_command` that POSTs to `/api/v1/syncs/run-all` starts every sync from one.
@@ -1111,6 +1229,12 @@ once. In the app, **Settings › Advanced › Coordinate with my server** takes 
 **Tools › API**. Then, before a run writes to a playlist, the phone reserves it here for ten minutes
 and renews the reservation every few minutes while it runs; the reservation is given back at the end,
 and ends by itself if the phone dies on the way.
+
+If the server has two addresses, one on your home network and one from outside (a domain or a
+tunnel), fill in **Address away from home** too: the phone uses the home one on Wi-Fi and the
+away one on mobile data, and tries the other if one does not answer. It works the same for the
+reservations, the syncs you hand over to this server, **Tools › My server** and the review. With
+only one address everything works as before. The row in Settings shows which one answered last.
 
 - The playlist is reserved by the other side (this server is writing there, or the phone is): the run
   is skipped, with the note "Running on Pixel 8: skipped" (or "Running on Trackhop server: skipped" on
@@ -1189,6 +1313,10 @@ services or other groups). Each member's Trackhop sends its signed changes and r
   reach. On a shared server, a mailbox belongs to the person whose token made it.
 
 ## Not there yet
+
+- No `arm/v7` image: a 32-bit Raspberry Pi or an older NAS needs a 64-bit system (`arm64`) or `amd64`.
+- Spotify without a key (the web connector) does not work on the server since 11/2026: Spotify
+  refuses it there, and the page says so. It stays experimental.
 
 The connectors that run a service's own web player (Amazon Music, Apple Music, SoundCloud with an
 account) need a browser inside Trackhop, so they stay in the app. Spotify and Deezer without a key

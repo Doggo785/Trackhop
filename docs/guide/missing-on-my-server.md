@@ -28,11 +28,50 @@ since when. Nothing is looked up for the list itself: it is made from what the s
 - **By album** groups the songs, so you can see that a whole album is missing.
 - **Tick** a song once you got it: it leaves the list (**Show ticked ones too (N)** brings the ticked ones
   back into view). A song your next sync finds leaves the list by itself.
-- **Export the list** as CSV, M3U, plain "Artist - Title" text or JSON.
+- **Export the list** as CSV, **Simple CSV** (`artist,title,album,length`, the length in seconds, one row per song), M3U, plain "Artist - Title" text or JSON.
 - **List for Lidarr**: the list in the shape of Lidarr's *Custom List*. On Docker and Desktop,
   Lidarr can read it straight from the server with a key of its own that opens only this list.
 
 Trackhop downloads and buys nothing: what you do with the list is up to you.
+
+## Save the list to a folder, by itself
+
+On [Desktop](desktop) and [Docker](docker), **Tools › Missing on my server › Also save to a folder**
+keeps the list up to date in a folder of the server, so Lidarr, a downloader or an importer finds it
+there without you downloading it by hand. Choose the folder, the formats (CSV, Simple CSV, M3U, text, JSON, Lidarr
+list) and, if you like, **one file per sync** too. The files are rewritten after every sync that
+changes the list, when you tick a song, and when Trackhop starts, always whole (written beside, then
+renamed), and only when their content changed.
+
+- Fixed names: `trackhop-missing.csv`, `trackhop-missing-simple.csv`, `.m3u`, `.txt`, `.json` and `trackhop-missing-lidarr.json`; with
+  one file per sync, `trackhop-missing-sync-NAME.csv` and so on.
+- Trackhop **never overwrites a file it did not make**: if the folder already has one with such a name, it
+  is left alone and the page says so. A file Trackhop made for a format you switch off is removed.
+- The folder must exist and be writable by Trackhop. On a server shared by several people, it is for
+  those allowed to use *Folders on the server* (Users page).
+- With Docker, mount a volume for it, for example in `docker-compose.yml`:
+
+  ```yaml
+  volumes:
+    - ./trackhop-data:/data
+    - /srv/music-lists:/lists   # the folder Lidarr or your importer reads
+  ```
+
+  and write `/lists` in the folder field. The same setting is `wantedFolder`, `wantedFolderFormats` and
+  `wantedFolderPerSync` in the [API](docker#api) (`PATCH /api/v1/settings`), `trackhop settings set` and the
+  MCP tool `change_setting`.
+- In the app, **Tools › Missing on my server › Save to a folder** does the same without a Trackhop server:
+  pick a folder with Android's picker (a folder on the phone, Syncthing, Nextcloud, an SMB share) and the
+  files are rewritten after every sync. If the app loses access to the folder, it tells you in a
+  notification; syncs are never affected.
+
+- With **Coordinate with my server** on ([Docker](docker#api) address and API token in the app's Settings), the app's
+  folder section also offers **Send to my Trackhop server**. After each sync to a personal server, the app
+  sends its own missing list to the server (`POST /api/v1/wanted/import`, up to 5000 tracks and 2 MB). The
+  server merges it into its list (the same song is one entry, shown with the origin `app`) and rewrites the
+  folder chosen there, so one folder holds what both the server's syncs and the phone's miss. Each send
+  replaces the app's previous one, so a song you got leaves the list. If the server can't be reached, the sync
+  is not affected: the log has one line.
 
 ## Match more of what you have
 

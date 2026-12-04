@@ -44,6 +44,8 @@ data class Track(
      * directory): the surest way to tell one show from another (see sync/Podcasts). Null for songs.
      */
     val feedUrl: String? = null,
+    /** Spotify artist ids of the track, where the listing gives them (see sync/AiArtists). Only lives during a run. */
+    @kotlinx.serialization.Transient val artistIds: List<String> = emptyList(),
     /** A followed podcast's id in Apple's podcast directory (iTunes), where it is known. */
     val itunesId: String? = null,
     /**
@@ -54,10 +56,37 @@ data class Track(
     /** The star rating of the song's album, as [rating]: 0 = none, 1..5 stars. */
     val albumRating: Int = 0,
     /**
+     * Stars iTunes/Music worked out for a song nobody rated (#80): the album's stars, shown hollow
+     * there (`Rating Computed`), or the album's own rating set by hand. 0 = none, or a [rating] set by
+     * hand. Copied only by a sync with [SyncJob.copyComputedRatings]. Kept in Trackhop's own CSV; never in JSON.
+     */
+    @kotlinx.serialization.Transient val computedRating: Int = 0,
+    /**
      * The service's id of the album the song is on, where its listing gives one (Subsonic's
      * `albumId`): the album whose rating a sync with [SyncJob.copyRatings] sets. Only lives during a run.
      */
     @kotlinx.serialization.Transient val albumId: String? = null,
+    /**
+     * Where the song's file is, where the service says (#103): a library file's `Location` (iTunes,
+     * rekordbox), an M3U/PLS/WPL entry, a personal server's own path (Subsonic `path`, Jellyfin/Emby
+     * `Path`, Plex `Media.Part.file`). The same file on both sides is the same song, whatever its tags
+     * say (see sync/PathMatch). Kept in Trackhop's own CSV; never in JSON.
+     */
+    @kotlinx.serialization.Transient val path: String? = null,
+    /**
+     * True when [isrc] is not the service's own but was looked up in Deezer's public catalogue
+     * (see sync/IsrcOracle): a strong hint, never proof. It counts as the same recording only where
+     * the lengths agree too (a remix or a live take must not pass for the studio one). Saved only when true.
+     */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val isrcDerived: Boolean = false,
+    /**
+     * Addresses of this very song on other services, where the source gives them (Tunefind's store
+     * links to Spotify, Apple Music, Deezer...): a strong hint for the destination that is one of
+     * them, which the engine asks for by id before it searches. Only lives during a run.
+     */
+    @kotlinx.serialization.Transient val links: List<String> = emptyList(),
 ) {
     val artistLine: String get() = artists.joinToString(", ")
     val isrcNorm: String? get() = isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }
@@ -119,6 +148,18 @@ data class SyncJob(
      * Unrated ones are left alone (never cleared); a rating is set only where it differs.
      */
     val copyRatings: Boolean = false,
+    /**
+     * With [copyRatings]: a song without stars of its own takes the ones iTunes/Music derived from
+     * its album ([Track.computedRating], shown hollow there) (#80). Off by default.
+     */
+    val copyComputedRatings: Boolean = false,
+    /**
+     * Copies only the stars ([copyRatings]): no playlist is made, read or written on the target. Each
+     * rated song of the source is looked for there (saved matches first, as in any sync) and gets its
+     * stars. "Copy stars for the whole library" (#102) makes one from every File playlist
+     * ([com.xlollx.songport.providers.LocalFilesProvider.ALL_ID]), see [com.xlollx.songport.sync.LibraryStars].
+     */
+    val starsOnly: Boolean = false,
     /**
      * The source replaces most of its tracks by itself (a Spotify daylist, Discover Weekly, Release
      * Radar): with [mirrorRemovals], large removals are expected and go through on scheduled runs too,
@@ -191,6 +232,8 @@ data class SyncJob(
     val shazam: Boolean = false,
     /** The source's cover last copied to the target (its address): a new one is copied again, where the target takes covers. */
     val sourceCover: String? = null,
+    /** The source's cover goes to the target, at creation and when the source changes it, where the target takes one. On by default. */
+    val copyCover: Boolean = true,
     /**
      * When the source last took a new name: renamed again within days, it is one that names itself
      * (a Spotify daylist, several titles a day), and the sync keeps its own name from then on.
@@ -304,7 +347,17 @@ data class MatchPolicy(
      * engine for such a target, never saved.
      */
     @kotlinx.serialization.Transient val fileNames: Boolean = false,
+    /**
+     * With [explicit] set: only that version ("Only clean" / "Only explicit"), not just preferred. A
+     * candidate the target marks as the other version is never chosen; a song the target has only in
+     * the other version is skipped and listed ([SyncReport.noVersion]). A song the service does not
+     * mark either way is taken. Off by default; nothing changes with [explicit] at 0.
+     */
+    val explicitOnly: Boolean = false,
 ) {
+    /** "Only clean" or "Only explicit" is on. */
+    val versionOnly: Boolean get() = explicitOnly && explicit != 0
+
     val acceptThreshold: Double get() = 0.70 + 0.08 * strictness
     val reviewThreshold: Double get() = 0.86 + 0.05 * strictness
 }
@@ -331,11 +384,24 @@ data class SyncReport(
      */
     val targetShrunkFrom: Int = 0,
     /**
-     * With [targetShrunkFrom]: the target is on a personal server whose ids change and listed nothing
-     * at all. Its library changed (files moved, imported anew) and the playlist lost its songs; running
-     * anyway rebuilds it.
+     * With [targetShrunkFrom]: the target is on a personal server whose ids change, and listed nothing
+     * at all or lost entries after a scan of its library newer than the last run. Its library changed
+     * (files moved, renamed, converted) and the playlist lost songs; running anyway rebuilds it, in
+     * the source's order.
      */
     val targetEmptied: Boolean = false,
+    /**
+     * Stopped before writing: a big change, and the copy of the destination it needs first
+     * (sync/DestinationCopies) could not be made. The preview, or "Sync anyway", goes ahead without it.
+     * Only a run started by hand stops so: a scheduled one goes ahead and says it ([copyWarning]).
+     */
+    val copyFailed: Boolean = false,
+    /**
+     * A scheduled run that went ahead without the copy of its destination, which could not be made:
+     * the line saying so (also among [notes]). The person is told: the bell, the server's
+     * Notifications page, the notification channels that want it.
+     */
+    val copyWarning: String? = null,
     /** The source was read and listed nothing at all (no loved tracks yet, an emptied playlist). */
     val sourceEmpty: Boolean = false,
     val added: Int = 0,
@@ -385,8 +451,22 @@ data class SyncReport(
     val notAdded: List<String> = emptyList(),
     /** Star ratings this run set on the target's songs and albums ([SyncJob.copyRatings]). */
     val ratingsSet: Int = 0,
+    /** Source tracks this run did not add because they are on the blocklist (sync/Blocklist). */
+    val blocked: Int = 0,
+    /**
+     * With "Only clean" / "Only explicit" ([MatchPolicy.explicitOnly]): source tracks the target has
+     * only in the other version, so not added. Not among the not found: searched again next run.
+     */
+    val noVersion: List<Track> = emptyList(),
 ) {
     val ok: Boolean get() = error == null
+    /**
+     * A run that read nothing and wrote nothing: skipped as unchanged, or because another device was
+     * writing there. Its lists are empty because nothing was looked at, not because all is settled:
+     * "To fix" and "Search again" keep reading the run before it (FileStore.listedReport).
+     */
+    val skipped: Boolean get() = !partial && error == null && sourceCount == 0 && !sourceEmpty && ignored == 0 &&
+        added == 0 && removed == 0 && unmatchedTracks.isEmpty() && reviewTracks.isEmpty() && unmatched.isEmpty()
     /** Stopped because there was no internet: what it did stays, and it runs again once the connection is back. */
     val offline: Boolean get() = netError == "OFFLINE"
 }
@@ -425,8 +505,10 @@ data class SyncPlan(
      * set only in the preview, where running anyway is a deliberate choice.
      */
     val targetShrunkFrom: Int = 0,
-    /** With [targetShrunkFrom]: emptied by a change of its server's library ([SyncReport.targetEmptied]). */
+    /** With [targetShrunkFrom]: emptied, wholly or in part, by a change of its server's library ([SyncReport.targetEmptied]). */
     val targetEmptied: Boolean = false,
+    /** Such a target let through by the user's confirmation: this run rebuilds it in the source's order. */
+    val rebuild: Boolean = false,
     /** When the target was read (epoch ms, 0 = not read: created now) and its version just then, where the service has one. */
     val targetReadAt: Long = 0,
     val targetVersion: String? = null,
@@ -448,6 +530,10 @@ data class SyncPlan(
     val unlistedToRepair: Int = 0,
     /** Each track to add (by its id) with the source track it was found for: searched again when the target does not show it after adding (#95). */
     val addSources: Map<String, Track> = emptyMap(),
+    /** Source tracks left out because they are on the blocklist ([SyncReport.blocked]). */
+    val blocked: Int = 0,
+    /** Source tracks the target has only in the other version ([SyncReport.noVersion]). */
+    val noVersion: List<Track> = emptyList(),
 )
 
 /**

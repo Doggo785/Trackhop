@@ -240,7 +240,7 @@ class SpotifyBridgeProvider(override val slot: String = "") : MusicProvider, Web
 
     private fun toPlaylist(j: JsonElement?): Playlist? {
         val id = j["id"].str ?: return null
-        return Playlist(id, j["name"].str ?: "", j["count"]?.long?.toInt() ?: -1, ownedByMe = j["owned"].bool != false && !SpotifyMade.isSpotifyMade(id), description = j["description"].str.orEmpty())
+        return Playlist(id, j["name"].str ?: "", j["count"]?.long?.toInt() ?: -1, ownedByMe = j["owned"].bool != false && !SpotifyMade.isSpotifyMade(id), description = j["description"].str.orEmpty(), imageUrl = BridgeImages.of(j))
     }
 
     private fun toTrack(j: JsonElement?): Track? {
@@ -330,6 +330,29 @@ class SpotifyBridgeProvider(override val slot: String = "") : MusicProvider, Web
                 b.getString("error")?.let { if (it.startsWith("unknown method")) return@withContext null; throw ProviderException("Spotify (web): $it") }
                 parseJson(b.getString("json") ?: return@withContext null).arr.mapNotNull { feedRelease(it) }
             }
+        }
+
+        /**
+         * The Charts source's Spotify chart reader ([com.xlollx.songport.providers.SpotifyCharts]): charts.spotify.com
+         * read with the web session of the first Spotify (web) account connected. Only where the connectors are
+         * built in (the GitHub and F-Droid build): the Google Play build never has one, plugin or not.
+         */
+        fun chartsReader(app: Context): SpotifyCharts.Reader = object : SpotifyCharts.Reader {
+            private fun account(): SpotifyBridgeProvider? =
+                if (!BridgePlugin.builtIn) null else Providers.connectors().filterIsInstance<SpotifyBridgeProvider>().firstOrNull { it.isConnected(app.env) }
+
+            private fun ask(method: String, arg: String?): Bundle {
+                val p = account() ?: throw ProviderException(app.env.text("error_not_connected", "Spotify (web)"))
+                val b = BridgePlugin.call(app, method, arg, null, p.slot) ?: throw ProviderException("Spotify (web): no answer")
+                b.getString("error")?.let { throw ProviderException("Spotify (web): $it") }
+                return b
+            }
+
+            override fun available(ctx: Env) = account() != null
+            override suspend fun overview(ctx: Env, country: String) = withContext(Dispatchers.IO) { ask("spotify.chartsOverview", country).getString("json").orEmpty() }
+            override suspend fun chart(ctx: Env, alias: String) = withContext(Dispatchers.IO) { ask("spotify.chart", alias).getString("json").orEmpty() }
+            override suspend fun onboarded(ctx: Env) = withContext(Dispatchers.IO) { ask("spotify.chartsOnboarded", null).getBoolean("onboarded", true) }
+            override suspend fun accept(ctx: Env) { withContext(Dispatchers.IO) { ask("spotify.chartsAccept", null) } }
         }
 
         /** One release of the connectors' "What's new" answer; null for one without an album, a name or a day. */

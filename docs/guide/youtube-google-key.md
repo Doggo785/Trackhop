@@ -14,12 +14,16 @@ one before.
 > normal: the "app" you create is **yours**, used only by **you**, and Google simply hasn't reviewed
 > it, because it doesn't need to. Nothing here costs money, and no credit card is asked.
 
+> **Easier: let Google guide you.** [Open the step-by-step guide in Google Cloud Shell](https://console.cloud.google.com/?cloudshell=true&cloudshell_git_repo=https://github.com/xlollx/trackhop&cloudshell_tutorial=cloudshell/youtube-google-key.md&cloudshell_workspace=cloudshell): it opens in
+> Google's console with a guide panel that creates the project, turns on the API and opens each page for you.
+> You don't run anything in the terminal.
+
 ## The quick way: Google's Personal mode (about 3 minutes)
 
 Since late 2026 Google has a **Personal mode** that makes the project and the key in one page. Nothing to
 verify, no test users, no publishing, and Google does **not** sign you out every 7 days. The only limit:
 **only the Gmail that makes the key can sign in with it** (for a second Google account, make a second key
-the same way).
+the same way). If you use the long way instead, **add your own Gmail as a test user** (Step 4), or Google answers "Access blocked: has not completed the Google verification process".
 
 1. Open [Google's Personal mode page](https://console.cloud.google.com/auth/overview/personal?clientType=desktop)
    signed in with **the Gmail whose YouTube playlists you'll sync**. If Google opens another of your

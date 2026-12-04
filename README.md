@@ -1,3 +1,6 @@
+> [!NOTE]
+> It's December and the holiday mood is on: I'll probably work less on the repo for a while, and issues and fixes may wait a bit. Nothing will be forgotten: with the new year I'll pick up the whole backlog, with new ideas too. Stay tuned! 🎄
+
 <p align="center"><img src="docs/assets/turntable.webp" width="360" alt=""></p>
 
 <h1 align="center">Trackhop</h1>
@@ -50,7 +53,7 @@ On your phone, on a schedule. No account, no server, no subscription.</p>
 </p>
 
 <p align="center">
-  <b>Self-hosted</b> <sub>(beta) on your server, NAS or Raspberry Pi</sub><br>
+  <b>Self-hosted</b> <sub>on your server, NAS or Raspberry Pi</sub><br>
   <a href="https://trackhop.org/guide/docker"><img src="docs/assets/badges/docker.svg" height="56" alt="Run it on Docker"></a>
   <a href="https://github.com/xlollx/umbrel-apps"><img src="docs/assets/badges/umbrel.svg" height="56" alt="Get it on Umbrel (community app store)"></a>
   <a href="https://trackhop.org/guide/docker#one-click-installs"><img src="docs/assets/badges/caprover.svg" height="56" alt="Get it on CapRover (One-Click Apps)"></a>
@@ -58,10 +61,10 @@ On your phone, on a schedule. No account, no server, no subscription.</p>
 </p>
 
 <p align="center">
-  <b>Cloud</b> <sub>(beta) no server at home: online in your own account, billed by the provider</sub><br>
-  <a href="https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fxlollx%2FTrackhop%2Fmain%2Fpackaging%2Fazure%2Fazuredeploy.json"><img src="docs/assets/badges/azure.svg" height="56" alt="Deploy on Azure (beta)"></a>
-  <a href="https://render.com/deploy?repo=https://github.com/xlollx/Trackhop"><img src="docs/assets/badges/render.svg" height="56" alt="Deploy on Render (beta)"></a>
-  <a href="https://railway.com/deploy/NC9rYj?referralCode=a8qH2n"><img src="docs/assets/badges/railway.svg" height="56" alt="Deploy on Railway (beta)"></a>
+  <b>Cloud</b> <sub>no server at home: online in your own account, billed by the provider</sub><br>
+  <a href="https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fxlollx%2FTrackhop%2Fmain%2Fpackaging%2Fazure%2Fazuredeploy.json"><img src="docs/assets/badges/azure.svg" height="56" alt="Deploy on Azure"></a>
+  <a href="https://render.com/deploy?repo=https://github.com/xlollx/Trackhop"><img src="docs/assets/badges/render.svg" height="56" alt="Deploy on Render"></a>
+  <a href="https://railway.com/deploy/NC9rYj?referralCode=a8qH2n"><img src="docs/assets/badges/railway.svg" height="56" alt="Deploy on Railway"></a>
 </p>
 
 <p align="center"><b>♥ Thank you</b> to the people who keep Trackhop free:<br>
@@ -78,7 +81,7 @@ THE ICON · Michel Henke · Pisqui❤️ · BjörnH. · Bougtib · Anonymous Mix
 <p align="center"><sub>More pictures: <a href="#gallery">Gallery</a>.</sub></p>
 
 Trackhop keeps playlists identical across Spotify, Apple Music, YouTube Music, Amazon Music, TIDAL,
-Deezer, SoundCloud, LiveOne, Subsonic/Navidrome, Koel, Jellyfin, Emby, Plex, Lyrion Music Server and Mopidy, with Last.fm, ListenBrainz and public NetEase
+Deezer, SoundCloud, LiveOne, Subsonic/Navidrome, Koel, Funkwhale, Jellyfin, Emby, Plex, Lyrion Music Server and Mopidy, with Last.fm, ListenBrainz and public NetEase
 Cloud Music, QQ Music and JioSaavn links as sources and playlist files (CSV, TSV, M3U, iTunes XML, JSON, pasted text) as a bridge to everything else. New in 2.0:
 playlists shared by a group whose members each use their own service, and Discover pages that follow a playlist's artists: new releases, concerts,
 setlists, records and merch. New in 2.1: several playlists shared behind one invite, one list of songs to fix for every sync,
@@ -104,27 +107,42 @@ F-Droid builds, Desktop and Docker (and, for the store apps on Google Play and A
 | | ✓ | ✓ | — | Official: Apple developer token (Apple's API cannot remove tracks) | All apps (not Desktop or Docker) |
 | **Amazon Music** | ✓ | ✓ | ✓ | Quick sign-in with your Amazon account (no public API) | GitHub, F-Droid · plugin |
 | **TIDAL** | ✓ | ✓ | ✓ | Official: your own free developer key | All builds |
+| [**Jamendo**](https://trackhop.org/guide/jamendo-key) | ✓ | ✓ | — | Official: your own free Jamendo app (client ID and secret); Creative Commons music only, adds favourites, no playlist writes | All builds |
+| **iBroadcast** | ✓ | ✓ | ✓ | Official (preview): your own free app, made on media.ibroadcast.com | All builds |
+| **Audius** | ✓ | ✓ | ✓ | Official: "Log in with Audius" with your own free API key, no secret | All builds |
+| **Audiomack** (experimental) | ✓ | ✓ | ✓ | Quick sign-in with your Audiomack account: your playlists and favourites (Audiomack has no public API) | GitHub, F-Droid, Desktop, Docker · plugin |
 | **Deezer** | ✓ | ✓ | ✓ | Quick sign-in with your Deezer account; a Family plan picks its profile | GitHub, F-Droid, Desktop, Docker · plugin |
-| | ✓ | ✓ | ✓ | Official (beta): only with an app id you already have, Deezer no longer creates new ones | All builds |
-| **LiveOne** | ✓ | ✓ | — | Quick sign-in (liked songs only, beta) | GitHub, F-Droid, Desktop, Docker · plugin |
-| **Navidrome / Subsonic** (Airsonic, Gonic, Ampache, LMS, Funkwhale) | ✓ | ✓ | ✓ | Your server's address and login | All builds |
+| | ✓ | ✓ | ✓ | Official (preview): only with an app id you already have; Trackhop has no Deezer app of its own and Deezer no longer creates new ones | All builds |
+| **LiveOne** | ✓ | ✓ | — | Quick sign-in (liked songs only) | GitHub, F-Droid, Desktop, Docker · plugin |
+| [**KKBOX**](https://trackhop.org/guide/kkbox) (preview, catalogue only) | ✓ | — | — | Paste a public playlist or chart link; your own free Open API key (Client ID and secret) | All builds |
+| **Navidrome / Subsonic** (Airsonic, Gonic, Ampache, LMS) | ✓ | ✓ | ✓ | Your server's address and login | All builds |
+| **Funkwhale** (preview) | ✓ | ✓ | ✓ | Your pod's address, your username and the Subsonic password from your Funkwhale settings | All builds |
 | **Jellyfin** | ✓ | ✓ | ✓ | Your server's address and login | All builds |
-| **Koel** (beta) | ✓ | ✓ | ✓ | Your server's address, your Koel email and the Subsonic API key from your Koel profile | All builds |
-| **Emby** (beta) | ✓ | ✓ | ✓ | Your server's address and login | All builds |
+| **Koel** (preview) | ✓ | ✓ | ✓ | Your server's address, your Koel email and the Subsonic API key from your Koel profile | All builds |
+| **Synology Audio Station** (experimental) | ✓ | ✓ | ✓ | Your NAS address with the DSM port, your DSM user name and password (no 2-step verification on that account) | All builds |
+| **Emby** (preview) | ✓ | ✓ | ✓ | Your server's address and login | All builds |
 | **Plex** | ✓ | ✓ | ✓ | Your server's address and token | All builds |
-| **Lyrion Music Server** (Logitech Media Server, beta) | ✓ | ✓ | ✓ | Your server's address (user and password if protected) | All builds |
-| **Mopidy** (beta) | ✓ | ✓ | ✓ | Your server's address | All builds |
+| **Lyrion Music Server** (Logitech Media Server, preview) | ✓ | ✓ | ✓ | Your server's address (user and password if protected) | All builds |
+| **Mopidy** (preview) | ✓ | ✓ | ✓ | Your server's address | All builds |
 | **Last.fm** | ✓ | ✓ (loved tracks) | ✓ (loved tracks) | Your username (loved tracks, scrobbles, top tracks); your password too to love tracks | All builds |
+| [**Libre.fm**](https://trackhop.org/guide/libre-fm) (preview) | ✓ | ✓ (loved tracks) | ✓ (loved tracks) | Your username (loved tracks, scrobbles); your password too to love tracks. No key needed | All builds |
+| [**Maloja**](https://trackhop.org/guide/maloja) (preview) | ✓ | — | — | Your server's address (and a second one for away from home); an API key is optional | All builds |
 | **ListenBrainz** | ✓ | ✓ | — | Your username (playlists, loved tracks); with your user token, it writes them too | All builds |
-| **SoundCloud** | ✓ | ✓ | ✓ | Quick sign-in with your SoundCloud account: your sets and likes (beta) | GitHub, F-Droid · plugin |
+| **SoundCloud** | ✓ | ✓ | ✓ | Quick sign-in with your SoundCloud account: your sets and likes (preview) | GitHub, F-Droid · plugin |
 | | ✓ | — | — | Paste a public set or likes link, no account | GitHub, F-Droid, Desktop, Docker |
 | **NetEase Cloud Music, QQ Music** | ✓ | — | — | Paste a public playlist link | GitHub, F-Droid, Desktop, Docker · plugin |
 | **JioSaavn** | ✓ | — | — | Paste a public playlist, album or song link | GitHub, F-Droid, Desktop, Docker · plugin |
-| **Gaana** | ✓ | ✓ | ✓ | Quick sign-in with your Gaana account: your playlists and favourite songs (alpha) | GitHub, F-Droid, Desktop, Docker · plugin |
+| **Gaana** | ✓ | ✓ | ✓ | Quick sign-in with your Gaana account: your playlists and favourite songs (experimental) | GitHub, F-Droid, Desktop, Docker · plugin |
 | | ✓ | — | — | Paste a public playlist link, no account | GitHub, F-Droid, Desktop, Docker · plugin |
-| **Anghami** | ✓ | ✓ | ✓ | Quick sign-in with your Anghami account: your playlists and likes (beta) | GitHub, F-Droid, Desktop, Docker · plugin |
-| **Qobuz** | ✓ | ✓ | ✓ | Quick sign-in with your Qobuz account (Google too): your playlists and favourite tracks (beta) | GitHub, F-Droid, Desktop, Docker · plugin |
+| **Anghami** | ✓ | ✓ | ✓ | Quick sign-in with your Anghami account: your playlists and likes (preview) | GitHub, F-Droid, Desktop, Docker · plugin |
+| **Qobuz** | ✓ | ✓ | ✓ | Quick sign-in with your Qobuz account (Google too): your playlists and favourite tracks | GitHub, F-Droid, Desktop, Docker · plugin |
 | | ✓ | — | — | Paste a public playlist link, no account | GitHub, F-Droid, Desktop, Docker · plugin |
+| [**Tunefind**](https://trackhop.org/guide/tunefind) | ✓ | — | — | Paste the link of a show, season, episode, film or game, no account | GitHub, F-Droid, Desktop, Docker · plugin |
+| | ✓ | — | — | Quick sign-in with your Tunefind account: the songs you favourited and the new songs of titles you follow (experimental) | GitHub, F-Droid, Desktop, Docker |
+| **Spotify Charts** | ✓ | — | — | Spotify's own charts, read with your Spotify quick sign-in (you accept Spotify's terms once, in Services) | GitHub, F-Droid, Desktop, Docker |
+| [**osu!**](https://trackhop.org/guide/games) (preview) | ✓ | ✓ | — | Your own free osu! app (client ID and secret) and your username; as a destination it writes a collection file for osu!stable | All builds |
+| [**Beat Saber**](https://trackhop.org/guide/games) (preview) | ✓ | ✓ | — | Your ScoreSaber or BeatLeader profile link, no account or key; as a destination it writes a .bplist playlist | All builds |
+| [**Clone Hero, YARG**](https://trackhop.org/guide/games) (preview) | ✓ | — | — | Your songs folder: each song.ini becomes a song, one playlist per setlist folder; the folder is never written to | All builds |
 | **TikTok** | ✓ | — | — | Share a video: Trackhop reads the song it uses, or recognises it from the audio | GitHub, F-Droid, Desktop, Docker · plugin |
 | **Internet radio, Shazam** | ✓ | — | — | What a station plays, or every song you Shazam | All builds |
 | **Charts** (Apple Music, Deezer) | ✓ | — | — | A country's Top 100, refreshed as it changes, no account; with an Apple Music developer token (the build's or your own) also Apple's Daily Top 100 of the world and of each country and the Top 25 of each city | All builds |
@@ -177,7 +195,7 @@ move. Trackhop is for keeping playlists in step over time, without handing your 
   *System Settings › Privacy & Security › Open Anyway* ([how](https://trackhop.org/guide/desktop#macos)). On the [Microsoft Store](https://apps.microsoft.com/detail/9PFX74Q2XN9P) (official connections only), also with
   `winget install 9PFX74Q2XN9P`. With [Chocolatey](https://community.chocolatey.org/packages/trackhop): `choco install trackhop`. *Coming soon, not live yet:* `winget install xlollx.Trackhop` (in review), and
   `flatpak install flathub io.github.xlollx.Trackhop` ([packaging/](packaging/README.md)).
-- **Server (Docker, beta)**: works for everyday use, still young. The same engine on a home server or a NAS, with a web page and
+- **Server (Docker)**: the same engine on a home server or a NAS, with a web page and
   scheduled syncs: `docker run -p 8080:8080 -v trackhop-data:/data ghcr.io/xlollx/trackhop`. Official
   APIs, personal servers and YouTube Music with pasted cookies (unofficial); see the
   [Docker guide](https://trackhop.org/guide/docker). To update: `docker pull ghcr.io/xlollx/trackhop`,
@@ -187,7 +205,7 @@ move. Trackhop is for keeping playlists in step over time, without handing your 
   ([how](https://trackhop.org/guide/docker#several-people-on-one-server)).
 - **iPhone, iPad**: no App Store app. The server's page goes on the home screen and opens like an app,
   while the syncs run on the server: [Trackhop on iPhone and iPad](https://trackhop.org/guide/iphone).
-- **On Azure (beta)**: no server at home? [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fxlollx%2FTrackhop%2Fmain%2Fpackaging%2Fazure%2Fazuredeploy.json) creates Trackhop
+- **On Azure**: no server at home? [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fxlollx%2FTrackhop%2Fmain%2Fpackaging%2Fazure%2Fazuredeploy.json) creates Trackhop
   on Azure Container Apps in your own subscription: always on, with an HTTPS address and its data on an Azure Files share.
   Billed to your subscription: about $5 a month in most regions when it sits idle between syncs, up to about $15 if it is busy all the time (estimate from Azure's list prices for Container Apps after its monthly free grant; storage costs cents). Remove it by deleting the resource group ([details](packaging/azure)).
 - Desktop and Docker also have **radio syncs**: Trackhop listens to an internet radio in the hours
@@ -210,15 +228,14 @@ common errors.
 
 ### Good to know
 
-- Apple Music, TIDAL, Deezer, SoundCloud and ListenBrainz are marked **beta** in
+- Apple Music, TIDAL, Deezer, SoundCloud and ListenBrainz are marked **preview** in
   the app: written against each service's documented API and working, but with far less real-world
   use than the rest, so a report about them is especially welcome.
-- Deezer (web) is marked **alpha**: covered by offline tests but not yet tried on real accounts. Try
-  it on a test playlist first and report what goes wrong. SoundCloud with your account is **beta**.
+- SoundCloud with your account is **preview**.
 - The app ships without service credentials of its own: on the services that require one (Spotify,
   YouTube Music, TIDAL, Last.fm) each user creates a free developer key, and the app walks
-  them through it in about two minutes. Deezer no longer accepts new apps that use its API, so its
-  official route is offered only to those who already have an app id; the others are told why. Or use the quick route: sign in on the service's own page.
+  them through it in about two minutes. Trackhop has no Deezer app of its own and Deezer no longer accepts new ones, so
+  its official route is offered only to those who already have an app id; the others are told why (*Why is there no Deezer?*). Or use the quick route: sign in on the service's own page.
   Personal servers and files need nothing.
 - License: AGPL-3.0-only, see [LICENSE](LICENSE). Security reports: [SECURITY.md](SECURITY.md).
 
@@ -266,7 +283,7 @@ reports are what make it better: if something does not work as it should, say so
 - **Install**: the signed APK from the [Releases](https://github.com/xlollx/Trackhop/releases/latest)
   page (updates install over it), [F-Droid](https://f-droid.org/packages/com.xlollx.songport/) or Obtainium. This build includes YouTube Music,
   Amazon Music and the Spotify/Apple Music web sign-in; no second app is needed.
-- **What helps most**: the connectors marked *beta* in Accounts, a sync of a big playlist (a thousand tracks and more), the review of the tracks
+- **What helps most**: the connectors marked *preview* in Accounts, a sync of a big playlist (a thousand tracks and more), the review of the tracks
   that were not found (one-tap proposals, the "likeliest" list, pasting a track link), scheduled syncs
   surviving the night, and backups of a whole account.
 - **How to report**: open an [issue](https://github.com/xlollx/Trackhop/issues/new/choose) and attach
@@ -342,7 +359,7 @@ reports are what make it better: if something does not work as it should, say so
 | Restore | Put back tracks removed by a mirror sync | From the log. |
 | YouTube quota | Ring with the units used today, and the searches | Since June 2026 searches have their own limit of 100 a day; writes cost 50 of the 10,000 units a day. The app shows what is left and what a sync will cost. |
 | Multiple accounts | Several accounts of the same service | Also for migrating between two accounts. |
-| Tools | Playlist generator (beta) | No key needed: start from artists you like (or a playlist of yours), pick a length and familiar or discovery; Trackhop takes similar artists and their most played songs from MusicBrainz and ListenBrainz (Deezer's public catalogue fills gaps), mixes them a few per artist and creates the playlist on the chosen service. Or describe a playlist; your own AI (OpenAI, Anthropic, Gemini or any OpenAI-compatible server, even local) proposes the tracks, Trackhop finds them on the chosen service through a normal sync. The proposal is reviewed before anything is created, the sync is marked with a spark and can be extended later with more AI picks. No AI of Trackhop's: your key, stored encrypted; only the text you type is sent. |
+| Tools | Playlist generator | No key needed: start from artists you like (or a playlist of yours), pick a length and familiar or discovery; Trackhop takes similar artists and their most played songs from MusicBrainz and ListenBrainz (Deezer's public catalogue fills gaps), mixes them a few per artist and creates the playlist on the chosen service. Or describe a playlist; your own AI (OpenAI, Anthropic, Gemini or any OpenAI-compatible server, even local) proposes the tracks, Trackhop finds them on the chosen service through a normal sync. The proposal is reviewed before anything is created, the sync is marked with a spark and can be extended later with more AI picks. No AI of Trackhop's: your key, stored encrypted; only the text you type is sent. |
 | | Manage playlists and library | Your playlists on a service in one list: rename, delete, make public or private (where the API allows it), search the tracks and remove them by track, artist or album, extend with AI, export. Above them, the saved albums, followed artists and podcasts, to search and remove from (and export). |
 | | Batch transfer | Pick many playlists of one service and send them all to another: one sync each, run one after the other, kept in Syncs. |
 | | Playlist tools | Copy, merge (skipping duplicates), split into parts, sort by artist/title/album/year/date added/duration, shuffle; always into a new playlist, the originals untouched. |
@@ -408,7 +425,9 @@ In Trackhop 2.1, in the app and in Desktop and Docker 2.1.0. Thanks to JPMarceli
 | | Safer runs | A source that lists fewer tracks than it counts is read again, and a sync that removes stops before writing anything if it is still short; a playlist made by a run whose reply was lost is never made twice. |
 | Matching | Across alphabets | A song listed in Cyrillic, Greek, kana, Hangul, Hebrew or Arabic matches its Latin name when artist and length agree. |
 | Files | Big libraries and files | An Apple Music/iTunes library or a playlist file of any size is read a piece at a time, then its playlists are offered to tick (#67). rekordbox XML collections are read the same way; WPL and ZPL (Windows Media Player, Groove, Zune) are read and written. |
-| Services | Koel (beta) | Your Koel server as a source and a target, on the Subsonic connector. |
+| Services | Koel (preview) | Your Koel server as a source and a target, on the Subsonic connector. |
+| | Funkwhale (preview) | Your Funkwhale pod as a source and a target, on the Subsonic connector, with its quirks handled. |
+| | iBroadcast (preview) | Your iBroadcast playlists, read and written through the official API with your own app. |
 | | Gaana (alpha, unofficial) | Your playlists and favourite songs, and public playlists from their link. GitHub/F-Droid builds, Desktop and Docker; the store builds through the plugin. [Guide](https://trackhop.org/guide/gaana). |
 | | Apple Music charts | Apple's Daily Top 100 of the world and of each country, and the Top 25 of each city, next to the Top 100. |
 | | Account choice | Every sign-in asks which account to use, the first account's too. |
@@ -457,28 +476,35 @@ The technical side of each connector (for a quick overview, see [Music services 
 | Service | Status | Login | What the build needs | Limits |
 |---------|--------|-------|----------------------|--------|
 | Spotify | complete | OAuth PKCE on Spotify's sign-in page, shown inside the app (a browser tab handed "Continue with Facebook" to the Facebook app, which then failed) | `SPOTIFY_CLIENT_ID`, redirect `songport://callback` | An app in *Development Mode* accepts 5 users and its owner needs Spotify Premium (February 2026 rules). *Extended Quota Mode* requires a registered company and 250,000 monthly active users. Since July 2026 the quota is counted per developer account, not per client ID. That is why the app walks each user through creating their own client ID: on Spotify this is the normal path. |
-| Apple Music | read and add, beta | MusicKit JS in an in-app WebView | `APPLE_DEVELOPER_TOKEN` (ES256 JWT, Apple Developer Program) | The API cannot remove tracks from a playlist: mirror syncs towards Apple Music only add and say so in the report. The developer token expires after at most 6 months. An Apple Music subscription is required. Library tracks do not expose an ISRC. |
+| Apple Music | read and add, preview | MusicKit JS in an in-app WebView | `APPLE_DEVELOPER_TOKEN` (ES256 JWT, Apple Developer Program) | The API cannot remove tracks from a playlist: mirror syncs towards Apple Music only add and say so in the report. The developer token expires after at most 6 months. An Apple Music subscription is required. Library tracks do not expose an ISRC. |
 | YouTube Music | built into the GitHub/F-Droid build; in the store builds (Play, AppGallery) via the [Trackhop Bridge](https://github.com/xlollx/Trackhop-Bridge/releases/latest) | Google sign-in on Google's page | nothing: the Bridge is installed separately, outside Google Play | Uses the web player's internal interface: not an official API, against the YouTube Terms of Service, may break without notice. No quota. The Bridge shows the notice before sign-in. |
 | YouTube Music (Google API) | via YouTube Data API v3 | Google OAuth | `GOOGLE_CLIENT_ID` (Android OAuth client: package + SHA-1), YouTube Data API enabled, OAuth verification for the `youtube` scope | 100 searches a day (their own bucket since June 2026) and 10,000 units a day for the rest (insert 50) per project, shared by every user of the same build. With own credentials the quota is the user's. No ISRC. |
 | Spotify (web) | complete, built in (GitHub/F-Droid) or via the [Trackhop Bridge](https://github.com/xlollx/Trackhop-Bridge/releases/latest) | Spotify sign-in on Spotify's page | nothing, and no Premium | Talks to the web player's own backend (the GraphQL gateway and the playlist store open.spotify.com uses), with the player's session token and client token; the query hashes are read from the player's own code. Since December 2025 Spotify refuses first-party tokens on the public Web API, which is why this route no longer touches it. No ISRC on this route: matching is by title, artist and duration. Not an official route, against Spotify's terms, may break without notice. |
 | Apple Music (web) | read, add and remove; rename and delete playlists; built in (GitHub/F-Droid) or via the Trackhop Bridge | Apple ID sign-in on Apple's page | nothing | The Bridge reads the web player's developer token and the music user token cookie; Trackhop then runs the same Apple Music code as above, with removals, renames and deletions sent to the web player's own backend (amp-api.music.apple.com), as music.apple.com does. Not an official route, against Apple's terms, may break without notice. |
 | Amazon Music | complete, built in (GitHub/F-Droid) or via the [Trackhop Bridge](https://github.com/xlollx/Trackhop-Bridge/releases/latest) | Amazon sign-in on Amazon's page | nothing | Amazon's official Web API is a closed beta for approved partners, so the Bridge uses the web player's interface (library playlists, playlist rows with their entry ids, search, create, add, remove, rename, delete). Not an official API, may break without notice. |
+| iBroadcast | preview | OAuth PKCE (device and browser flows exist; the browser one is used) | the user's own client ID (`IBROADCAST_CLIENT_ID` only as an optional build default, never shipped) | Official JSON API (`IBroadcastProvider.kt`): library from `library.ibroadcast.com` (arrays with a field `map`), playlist modes on `api.ibroadcast.com`; no search call, so songs are looked up in the library. Playlists read and written (create, append, remove, rename, reorder, delete, public switch); no liked songs, albums or ratings yet. Not yet tried on a live account. |
 | TIDAL | complete | OAuth PKCE | `TIDAL_CLIENT_ID` | API v2 (JSON:API) still evolving; endpoints isolated in `TidalProvider.kt`. |
-| Deezer | beta; offered only with an app id (the build's or the user's) or to an account already added | OAuth implicit | `DEEZER_APP_ID` and an https redirect page (`docs/deezer-redirect.html`) | Deezer no longer creates new apps: without an app id the route is not offered, and Accounts › Add says why. Playlists read from Deezer carry no ISRC. Beta: limited real-world use. |
-| LiveOne (web) | presets (liked songs): read and add, beta; GitHub/F-Droid, Docker and Desktop only | LiveOne's own page in the app (Docker/Desktop: paste the `slackerUser` entry) | nothing | No public API: the web player's backend, unofficial. Playlists of one's own need LiveOne's paid plan (not handled yet); no removal; stations play only in the US. |
-| Subsonic / Navidrome (Airsonic, Gonic, Ampache, LMS, Funkwhale) | complete | server URL, user, password (md5+salt token) | nothing | Starred tracks = likes. Ampache checks the token against the separate *Subsonic password* (or the API key) from *Preferences → Account*, not the account password; the app says so when Ampache refuses the login. |
+| Jamendo | read: playlists, favourites (Liked songs), search; write: add favourites only | OAuth 2.0 authorization code with `state` (`api.jamendo.com/v3.0/oauth`), no PKCE; the refresh token rotates at every renewal | nothing in the build: the user's own Jamendo app (client ID and secret, [guide](docs/guide/jamendo-key.md)) | Official API. The v3.0 docs list no playlist write or favourite removal, so none is made. Creative Commons catalogue: most mainstream tracks are reported not found. Errors arrive as `headers.code` of a 200 answer (6 = rate limit, 12 = token). Endpoints isolated in `JamendoProvider.kt`; none checked against the live service. |
+| Deezer | preview; offered only with an app id (the build's or the user's) or to an account already added | OAuth implicit | `DEEZER_APP_ID` and an https redirect page (`docs/deezer-redirect.html`) | Trackhop has no Deezer app of its own and Deezer no longer creates new apps: without an app id the route is not offered, and Accounts › Add says why. Playlists read from Deezer carry no ISRC. Beta: limited real-world use. |
+| Audius | complete | OAuth PKCE (`api.audius.co/v1/oauth`, JSON token calls) | nothing in the build: the user's own API key (audius.co/settings › Developer Apps) and an https redirect (`docs/audius-redirect.html`) | Official API, `write` scope: playlists and favourites read and written; playlist writes replace the whole `playlist_contents` list. Few tracks carry an ISRC: matching by title and artist. Endpoints isolated in `AudiusProvider.kt`; none checked against the live service. |
+| LiveOne (web) | presets (liked songs): read and add, preview; GitHub/F-Droid, Docker and Desktop only | LiveOne's own page in the app (Docker/Desktop: paste the `slackerUser` entry) | nothing | No public API: the web player's backend, unofficial. Playlists of one's own need LiveOne's paid plan (not handled yet); no removal; stations play only in the US. |
+| Subsonic / Navidrome (Airsonic, Gonic, Ampache, LMS) | complete | server URL, user, password (md5+salt token) | nothing | Starred tracks = likes. Ampache checks the token against the separate *Subsonic password* (or the API key) from *Preferences → Account*, not the account password; the app says so when Ampache refuses the login. |
+| Funkwhale | preview | pod URL, username, Subsonic password (md5+salt token) | nothing | A pod speaks a subset of Subsonic under `/rest` and names itself in every answer (`type: funkwhale`), so it runs on the Subsonic connector (`FunkwhaleProvider.kt`). From the pod's source: the *Subsonic password* of Settings is needed (not the account one); `star` and `updatePlaylist` read one id or one `songIndexToRemove` per call, so they go one by one (highest position first), and a removal by position is refused when the playlist has songs the pod does not list; `createPlaylist` with an id only adds, so no rewrite or reorder; an empty playlist answers 70 and reads as empty; no albums/artists, ratings, play counts or public switch. Not yet tried on a live pod. |
 | Jellyfin | complete | server URL, user, password | nothing | Favourites supported. |
-| Koel | beta | server URL, Koel email, Subsonic API key (md5+salt token, the key never travels) | nothing | Koel speaks OpenSubsonic ([docs](https://docs.koel.dev/usage/subsonic)), so it runs on the Subsonic connector: playlists read and written (create, add, remove, rename, delete), favourites as liked songs. The key is the *Subsonic API key* of *Profile › Subsonic*, not the Koel password; the app says so when Koel refuses the sign-in. Koel has no public/private switch for playlists through this API and reports no play counts. Not yet tried on a real Koel server. |
-| Emby | beta | server URL, user, password | nothing | Jellyfin's API (Emby is where Jellyfin forked from) under `/emby`, with `X-Emby-Authorization`/`X-Emby-Token`; favourites supported. Not yet tried on a real Emby server. |
+| Koel | preview | server URL, Koel email, Subsonic API key (md5+salt token, the key never travels) | nothing | Koel speaks OpenSubsonic ([docs](https://docs.koel.dev/usage/subsonic)), so it runs on the Subsonic connector: playlists read and written (create, add, remove, rename, delete), favourites as liked songs. The key is the *Subsonic API key* of *Profile › Subsonic*, not the Koel password; the app says so when Koel refuses the sign-in. Koel has no public/private switch for playlists through this API and reports no play counts. Not yet tried on a real Koel server. |
+| Emby | preview | server URL, user, password | nothing | Jellyfin's API (Emby is where Jellyfin forked from) under `/emby`, with `X-Emby-Authorization`/`X-Emby-Token`; favourites supported. Not yet tried on a real Emby server. |
 | Plex | complete | server URL and X-Plex-Token | nothing | Music playlists only. A new playlist is created empty on the server's library, then filled (checked on Plex 1.43). |
-| Lyrion Music Server | beta | server URL; user and password only with password protection (HTTP Basic) | nothing | The documented CLI commands as JSON-RPC on `/jsonrpc.js`: `playlists`, `playlists tracks`, `titles search:`, `playlists new/edit/rename/delete`. Tracks are added by url and removed by position; a playlist keeps a track once and names are unique (a taken name is refused, never overwritten). No favourites, no ISRC. Not yet tried on a real server. |
-| Mopidy | beta | server URL (Mopidy has no sign-in) | nothing | The documented core API as JSON-RPC on `/mopidy/rpc`: `core.playlists.as_list/lookup/create/save/delete`, `core.library.lookup/search`. A playlist is read, changed and saved whole; no rename (the uri would change); a taken name is refused, since the M3U backend would replace the file. No favourites, no ISRC. Not yet tried on a real server. |
+| Lyrion Music Server | preview | server URL; user and password only with password protection (HTTP Basic) | nothing | The documented CLI commands as JSON-RPC on `/jsonrpc.js`: `playlists`, `playlists tracks`, `titles search:`, `playlists new/edit/rename/delete`. Tracks are added by url and removed by position; a playlist keeps a track once and names are unique (a taken name is refused, never overwritten). No favourites, no ISRC. Not yet tried on a real server. |
+| Mopidy | preview | server URL (Mopidy has no sign-in) | nothing | The documented core API as JSON-RPC on `/mopidy/rpc`: `core.playlists.as_list/lookup/create/save/delete`, `core.library.lookup/search`. A playlist is read, changed and saved whole; no rename (the uri would change); a taken name is refused, since the M3U backend would replace the file. No favourites, no ISRC. Not yet tried on a real server. |
 | Last.fm | read; loves with a session | username (+ password once, for a session) | `LASTFM_API_KEY` + `LASTFM_SHARED_SECRET`, or a key and secret entered by the user | Loved tracks, recent scrobbles and the month's most played as sources; Loved tracks as a target (track.love / track.unlove) once signed in with the password, which is used once for `auth.getMobileSession` and not kept. |
-| ListenBrainz | read-only, beta | username | nothing | Playlists and loved tracks, source only. |
+| ListenBrainz | read-only, preview | username | nothing | Playlists and loved tracks, source only. |
+| Libre.fm | read; loves with a session, preview | username (+ password once, for a session) | nothing: GNU FM takes any 32 character API key, a placeholder is sent | The Audioscrobbler 2.0 API of GNU FM at `libre.fm/2.0/`, through the Last.fm code (`AudioscrobblerProvider`): `user.getlovedtracks`, `user.getrecenttracks`, `track.love/unlove`; the session by `auth.getMobileSession` with the `authToken` (md5 of the user and the md5 of the password), never the password. |
+| Maloja | read-only, preview | server URL (and an away URL), API key optional | nothing | The native API at `/apis/mlj_1`: `test` (checks the key), `scrobbles` (latest 200), `charts/tracks` (all time, `in=thismonth`). Source only. |
+| KKBOX | catalogue only, preview | none: the user's own Open API Client ID and secret | **never shipped**: the user's own | The Open API v1.1 with the client credentials flow (`account.kkbox.com/oauth2/token`): `shared-playlists`, `charts`, `featured-playlists`, `new-hits-playlists` and their `/tracks`, territory TW. Public pages are behind a bot check, so they are not read. |
 | Files | complete | | | Import/export through the system file picker, or "Paste a list". |
-| SoundCloud | your account (sets, likes: read, create, add, remove; beta) built into the GitHub/F-Droid build and in the Trackhop Bridge; public links read-only on every non-Play build and the server; unofficial | none: paste a public set or likes link | nothing | No public API for new apps, so the link is read the way soundcloud.com's web player reads it, with the client id the site ships in its scripts. Sets (playlists, albums, EPs, unlisted ones with their secret link) and a user's public likes page; nothing to sign in to, never a destination. ISRC and album only where the uploader filled in the label metadata; otherwise "Artist - Title" is split from the title. Not an official route, may break without notice: the app then says it needs an update. |
+| SoundCloud | your account (sets, likes: read, create, add, remove; preview) built into the GitHub/F-Droid build and in the Trackhop Bridge; public links read-only on every non-Play build and the server; unofficial | none: paste a public set or likes link | nothing | No public API for new apps, so the link is read the way soundcloud.com's web player reads it, with the client id the site ships in its scripts. Sets (playlists, albums, EPs, unlisted ones with their secret link) and a user's public likes page; nothing to sign in to, never a destination. ISRC and album only where the uploader filled in the label metadata; otherwise "Artist - Title" is split from the title. Not an official route, may break without notice: the app then says it needs an update. |
 | NetEase Cloud Music, QQ Music | public links, read-only, unofficial; GitHub/F-Droid build, Docker and Desktop from the site only | none: paste a public playlist link | nothing | No interface for third-party apps, so a public playlist is read the way the sites' own pages read it, with no account: title, artists, album and duration, no ISRC. Never a destination, never a sign-in. Not an official route, may break without notice: the app then says it needs an update. [More](https://trackhop.org/guide/netease-qq-music). |
-| Gaana | quick sign-in (alpha) and public links, unofficial; GitHub/F-Droid build, Docker and Desktop from the site only | sign in on Gaana's own page (Docker and Desktop: paste the session); or none: paste a public playlist link | your playlists and favourite songs (create, add, remove, rename, delete) | No interface for third-party apps, so Trackhop talks to gaana.com the way its own pages do. Songs carry their ISRC, so matches are exact where the other service has it too. Not an official route, against Gaana's terms, may break without notice. [More](https://trackhop.org/guide/gaana) |
+| Gaana | quick sign-in (experimental) and public links, unofficial; GitHub/F-Droid build, Docker and Desktop from the site only | sign in on Gaana's own page (Docker and Desktop: paste the session); or none: paste a public playlist link | your playlists and favourite songs (create, add, remove, rename, delete) | No interface for third-party apps, so Trackhop talks to gaana.com the way its own pages do. Songs carry their ISRC, so matches are exact where the other service has it too. Not an official route, against Gaana's terms, may break without notice. [More](https://trackhop.org/guide/gaana) |
 | JioSaavn | public links, read-only, unofficial; GitHub/F-Droid build, Docker and Desktop from the site only | none: paste a public playlist, album or song link | nothing | No interface for third-party apps, so the link is read the way jiosaavn.com's own pages read it, with no account: title, artists, album and duration, no ISRC. Never a destination, never a sign-in. Not an official route, may break without notice: the app then says it needs an update. |
 | Qobuz, Pandora | not connectable | | | Partner-only or closed-beta APIs. Use files. |
 
@@ -727,7 +753,7 @@ shared key.
   the loopback flow. Every click, the "add yourself as a test user" step and every Google error are in
   [YouTube Music with your own Google key](https://trackhop.org/guide/youtube-google-key).
 - TIDAL: a client ID from developer.tidal.com.
-- Deezer: an application ID from developers.deezer.com, for those who already have one: Deezer
+- Deezer: an application ID from developers.deezer.com, for those who already have one (Trackhop has none of its own): Deezer
   stopped registering new apps in 2025 ([Deezer community](https://en.deezercommunity.com/features-feedback-44/api-auth-impossible-80857)),
   and an existing app keeps working. Without one the official route is not offered at all (Accounts ›
   Add says why); use the "Deezer (web)" connector, which needs no app and lets a Family plan pick
@@ -906,7 +932,7 @@ How Deezer (web) moves to a Family plan's profile (#82) follows the idea of
 
 ## Known limits
 
-- The connectors marked *beta* in the app (Apple Music, Deezer, SoundCloud with an account,
+- The connectors marked *preview* in the app (Apple Music, Deezer, SoundCloud with an account,
   ListenBrainz) follow each service's documented API and work, but have had limited
   real-world use: the app says so on the connector's card and asks for reports.
 - YouTube (official API): the daily quota is 100 searches per key (their own bucket since June 2026), plus 10,000 units for the rest; long syncs

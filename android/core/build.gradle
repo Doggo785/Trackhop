@@ -27,6 +27,8 @@ dependencies {
 }
 
 test {
+    // No lookups in Deezer's and MusicBrainz's catalogues from the tests (see IsrcOracle.enabled).
+    systemProperty 'trackhop.catalogLookups', 'off'
     testLogging {
         events "failed"
         exceptionFormat "full"
@@ -34,4 +36,15 @@ test {
         showCauses true
         showStackTraces false
     }
+}
+
+// Phase-0 benchmark of the current Matcher on the gold set (src/test/resources/matchbench): prints the
+// report and writes build/matchbench/features.csv. `--args=--update-snapshot` rewrites snapshot.tsv.
+tasks.register('matchBench', JavaExec) {
+    group = 'verification'
+    description = 'Runs the current Matcher on the gold set and writes the report and features.csv'
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.xlollx.songport.sync.matchbench.MatchBenchKt'
+    systemProperty 'trackhop.catalogLookups', 'off'
 }

@@ -54,6 +54,8 @@ private const val LONG_PAUSE_SECONDS = 1800
 private const val LONG_BLOCK_SECONDS = 3600L
 /** The longest gap between two searches after a service refused them: long enough to get an answer. */
 private const val MAX_SEARCH_SPACING_MS = 10_000L
+/** Stars-only songs known by a saved match alone from which the target's whole listing is read once (see SyncEngine.applyStars). */
+private const val STARS_LISTING_FROM = 50
 /** Additions from which a slow, one-at-a-time target (see MusicProvider.addSpacingMs) is worth a note. */
 private const val SLOW_ADD_NOTE_FROM = 60
 /** How many added tracks a report keeps for its list: enough to read, small enough for a stored report. */
@@ -65,6 +67,12 @@ private const val RESET_AFTER_CHUNKS = 15
 private const val MISS_SCORE = -1.0
 /** Searches with a MusicBrainz id in hand and no tagged file among the candidates, after which a server's library counts as untagged. */
 private const val MBID_PROBE = 20
+/** New MusicBrainz lookups for the tracks a run did not find: at one a second, two minutes at most after a run. */
+private const val MB_PER_RUN = 120
+/** How long a run to a personal server asks MusicBrainz for the artists of Lidarr's list by name: the rest on the next runs. */
+private const val LIDARR_NAMES_MS = 20_000L
+/** New questions to Deezer's catalogue before a run's matching (two calls a track, about 2 minutes): the rest on the next runs, or asked one by one where the target searches by ISRC. */
+private const val ISRC_PER_RUN = 500
 /**
  * Attese crescenti quando la rete non risponde. Una sync programmata parte spesso mentre il telefono
  * si sta svegliando: WorkManager la lancia appena il sistema dichiara la rete "connessa", ma il DNS
@@ -72,8 +80,28 @@ private const val MBID_PROBE = 20
  */
 internal var NETWORK_RETRY_SECONDS = intArrayOf(5, 15, 30, 60, 120)
 
-/** Tries of a call whose host does not resolve before the run ends as offline (see [NETWORK_RETRY_SECONDS]). */
+/** Tries of a call to a personal server that answers at neither address before the run ends as offline. */
 internal const val DNS_ATTEMPTS = 2
+
+/**
+ * Waits before each new try of a call whose name does not resolve while the device says it is online
+ * (DNS back a few seconds after the network is reported up): ~30 s in all, then the run ends.
+ */
+internal var DNS_RETRY_SECONDS = intArrayOf(5, 10, 15)
+
+/** One tick of a visible network wait, in ms; tests set it to 0 so they do not sleep. */
+internal var RETRY_TICK_MS = 1000L
+
+/**
+ * "The network changed" (Android: ConnectivityManager's onAvailable / onCapabilitiesChanged): a
+ * running network wait ends at once and the call is tried again. A counter, so a wait only has to
+ * remember what it saw when it began.
+ */
+object NetworkChanged {
+    @Volatile var version = 0L
+        private set
+    fun signal() { version++ }
+}
 
 /** Errori di trasporto che passano da soli: risoluzione del nome, connessione rifiutata o caduta, timeout. */
 fun isTransientNetwork(msg: String?): Boolean {
@@ -124,6 +152,17 @@ class SyncEngine(
     /** Personal servers whose search results carried a MusicBrainz tag, and per server the searches that showed none: see [withMbids]. */
     private val mbidTagged: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val mbidBlind = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    /**
+     * "Only clean" / "Only explicit" ([MatchPolicy.versionOnly]): per source track searched, the match
+     * the target has only in the other version (so not taken); and the targets whose candidates
+     * were looked at, and those among them that mark any song explicit or clean.
+     */
+    private val otherVersionOnly = java.util.concurrent.ConcurrentHashMap<String, Track>()
+    /** The key of [otherVersionOnly]: the source track on one target service (two syncs may run at once). */
+    private fun versionKey(dst: MusicProvider, s: Track) = dst.id + "|" + s.id
+    private fun onlyOtherVersion(dst: MusicProvider, s: Track, policy: MatchPolicy) = policy.versionOnly && otherVersionOnly.containsKey(versionKey(dst, s))
+    private val versionLooked: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val versionMarked: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** The tracks the last [run] put on the "Missing on my server" list for the first time (see [Wanted]): the server's webhook tells them. */
     @Volatile var wantedAdded: List<Wanted.Want> = emptyList()
@@ -132,6 +171,8 @@ class SyncEngine(
     suspend fun run(job: SyncJob, unattended: Boolean = false, onProgress: (Progress) -> Unit = {}): SyncReport {
         val started = System.currentTimeMillis()
         val reportId = UUID.randomUUID().toString()
+        // "Skip known AI artists": the list is refreshed at most once a week, and only when the switch is on.
+        AiArtists.ensure(store)
         // The source's version before anything is read: a change during the run is seen next time.
         val (src0, dst0) = runCatching { providers(job) }.getOrNull() ?: (null to null)
         val sourceVersion = job.source.playlistId?.let { id -> src0?.let { runCatching { it.playlistVersion(env, id) }.getOrNull() } }
@@ -166,9 +207,30 @@ class SyncEngine(
 
     /** The matching's revision and what of [job] changes a run's outcome: another one, and an unchanged source is read anyway. */
     internal fun runKey(job: SyncJob): Int = listOf(
-        Matcher.REVISION, job.policy, job.source.provider, job.source.playlistId, job.target.provider, job.target.playlistId,
+        Matcher.REVISION, policyKey(job.policy), job.source.provider, job.source.playlistId, job.target.provider, job.target.playlistId,
         job.mirrorRemovals, job.archive, job.followsChanges, job.copyRatings, job.keepOrder, job.ignoredSourceIds.toSet(), job.linkedJobId,
-    ).hashCode().let { if (it == 0) 1 else it }
+    ).let { if (job.copyComputedRatings) it + "computedRatings" else it }
+        .let { if (job.starsOnly) it + "starsOnly" else it }
+        // Added only when on, so the key of every other sync stays what it was.
+        .let { if (job.policy.explicitOnly) it + "explicitOnly" else it }
+        .let { k -> Blocklist.signature(store.data.settings.blocklist).let { b -> if (b != 0) k + "blocklist:$b" else k } }
+        .let { k -> store.data.settings.let { if (it.skipAiArtists) k + "aiArtists:${AiArtists.current.updated}:${it.aiNotAi.hashCode()}" else k } }
+        .hashCode().let { if (it == 0) 1 else it }
+
+    /**
+     * [p]'s hash as [MatchPolicy] had it before [MatchPolicy.explicitOnly] (its first six fields, the
+     * same arithmetic as a data class): a new field would otherwise change every sync's [runKey] and
+     * read every unchanged source again once. The new field counts in [runKey] only when on.
+     */
+    internal fun policyKey(p: MatchPolicy): Int {
+        var h = p.strictness.hashCode()
+        h = h * 31 + p.explicit.hashCode()
+        h = h * 31 + p.sameAlbum.hashCode()
+        h = h * 31 + p.studioOnly.hashCode()
+        h = h * 31 + p.artistsMayDiffer.hashCode()
+        h = h * 31 + p.fileNames.hashCode()
+        return h
+    }
 
     /**
      * Only adds, one way: no removals, not a half of a two-way pair, not a radio, and its last run
@@ -239,7 +301,12 @@ class SyncEngine(
             if (job.target.provider in SPOTIFY_IDS && com.xlollx.songport.providers.SpotifyMade.isSpotifyMade(job.target.playlistId)) {
                 throw ProviderException(str("error_read_only", job.target.playlistName.ifBlank { job.target.playlistId.orEmpty() }))
             }
-            val plan = plan(job, onProgress, unattended = unattended)
+            // A scheduled run whose copy could not be made goes ahead: the line saying so, for the report and the notice.
+            var copyWarning: String? = null
+            // Stars only (#102): no playlist to make on the target, nothing added to one.
+            val plan = plan(job, onProgress, createTarget = !job.starsOnly, unattended = unattended).let { p ->
+                copyDestination(job, p, unattended, onProgress)?.let { (note, missed) -> if (missed) copyWarning = note; p.copy(notes = p.notes + note) } ?: p
+            }
             env.log("engine", "${job.name}: plan ready in ${(System.currentTimeMillis() - started) / 1000}s: source ${plan.sourceCount}, " +
                 "not found ${plan.unmatched.size}, to review ${plan.uncertain.size}, removals held back ${plan.heldBackRemovals}" +
                 if (plan.searchInterrupted) ", search interrupted" else "")
@@ -256,7 +323,9 @@ class SyncEngine(
                     ),
                 )
             }
-            apply(job, plan, started, reportId, onProgress)
+            (if (job.starsOnly) applyStars(job, plan, started, reportId, onProgress) else apply(job, plan, started, reportId, onProgress))
+                .let { r -> copyWarning?.let { r.copy(copyWarning = it) } ?: r }
+                .also { if (it.error == null) lookUpUnmatched(job, it.unmatchedTracks) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             // Il sistema ha fermato il worker (cambio di rete, limiti): non e' un esito della sync e
             // WorkManager la fara' ripartire; gli abbinamenti fatti finora sono gia' in cache.
@@ -267,12 +336,91 @@ class SyncEngine(
             // just above), and marked so the run is tried again once the connection is back.
             val net = NetError.kind(e)
             // A personal server at neither of its addresses: said with its name, and what to check.
-            val bothDown = NetError.bothDown(e)?.let { str("server_both_down", it.server) }
+            val bothDown = NetError.bothDown(e)?.let { str("server_both_down", it.server) + "\n" + com.xlollx.songport.net.ServerAddresses.explain(it) { n, a -> str(n, *a) } }
             SyncReport(reportId, job.id, job.name, started, System.currentTimeMillis() - started,
                 error = bothDown ?: netText(net) ?: e.message ?: e.javaClass.simpleName, targetShrunkFrom = (e as? TargetShrunkException)?.expected ?: 0,
                 targetEmptied = (e as? TargetShrunkException)?.emptied == true,
+                copyFailed = e is DestinationCopies.Failed,
                 netError = net.takeIf { it != NetError.Kind.NONE }?.name)
         }
+
+    /**
+     * Before a big change of the destination ([DestinationCopies.needed]): its playlists and library
+     * saved as they are, or a copy of the last hours kept for it (a batch's first). Answers the note
+     * for the report, and whether it says the copy is missing. A copy that cannot be made:
+     * - on a scheduled run ([unattended]), nobody there to ask: the run goes ahead, and its note says
+     *   no copy could be made (the person is told: [SyncReport.copyWarning]);
+     * - on a run started by hand, the run stops before any write ([DestinationCopies.Failed]), unless the
+     *   person said to go ahead without one: then one log line, and the run as ever.
+     */
+    private suspend fun copyDestination(job: SyncJob, plan: SyncPlan, unattended: Boolean, onProgress: (Progress) -> Unit): Pair<String, Boolean>? {
+        val dst = runCatching { providers(job).second }.getOrNull() ?: return null
+        if (!DestinationCopies.needed(env, job, plan, dst)) return null
+        // A "go ahead without a copy" serves the next run started by hand, whatever its copy's fate.
+        val withoutCopy = !unattended && runCatching { DestinationCopies.takeConfirmation(env, job.id) }.getOrDefault(false)
+        // Syncs to one account started together: the first copies, the others wait and take its copy.
+        DestinationCopies.lock(dst.id).withLock { return copyDestinationLocked(job, plan, dst, unattended, withoutCopy, onProgress) }
+    }
+
+    private suspend fun copyDestinationLocked(job: SyncJob, plan: SyncPlan, dst: MusicProvider, unattended: Boolean, withoutCopy: Boolean, onProgress: (Progress) -> Unit): Pair<String, Boolean>? {
+        DestinationCopies.recent(env, dst.id)?.let { kept ->
+            env.log("engine", "${job.name}: ${dst.displayName} was copied ${(System.currentTimeMillis() - kept.takenAt) / 60_000} min ago (before ${kept.reason}): that copy stands")
+            return str("note_destination_copy", dst.displayName, formatTime(kept.takenAt)) to false
+        }
+        val changes = plan.toAdd.size + plan.toRemove.size + plan.duplicates.size
+        return try {
+            val copy = DestinationCopies.take(env, dst, job.name, onProgress = onProgress)
+            env.log("engine", "${job.name}: $changes changes ahead, ${dst.displayName} copied first: ${copy.lists} lists, ${copy.tracks} tracks" +
+                if (copy.unread.isNotEmpty()) ", not read: ${copy.unread.joinToString(", ").take(200)}" else "")
+            str("note_destination_copy", dst.displayName, formatTime(copy.takenAt)) to false
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val why = e.message ?: e.javaClass.simpleName
+            if (withoutCopy) {
+                env.log("engine", "${job.name}: the copy of ${dst.displayName} failed ($why): going ahead without it, as confirmed")
+                return null
+            }
+            if (unattended) {
+                env.log("engine", "${job.name}: the copy of ${dst.displayName} failed ($why): scheduled run, going ahead without it")
+                return str("note_destination_copy_missed", dst.displayName, why) to true
+            }
+            env.log("engine", "${job.name}: the copy of ${dst.displayName} failed ($why): stopped before writing")
+            throw DestinationCopies.Failed(str("error_destination_copy", dst.displayName, why))
+        }
+    }
+
+    private fun formatTime(epoch: Long): String =
+        java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(epoch))
+
+    /**
+     * The MusicBrainz recordings, and their artists, of the tracks a run did not find that have an
+     * ISRC (their own or the catalogue's): "Missing on my server", its exports and Lidarr's list read
+     * them from the cache ([MusicBrainz.known]). At most [MB_PER_RUN] new lookups a run, one a
+     * second; the rest on the next runs. Never a reason to fail the run.
+     */
+    private suspend fun lookUpUnmatched(job: SyncJob, unmatched: List<Track>) {
+        if (!IsrcOracle.enabled || !store.data.settings.isrcLookup) return
+        try {
+            // A run to a personal server also brings the rest of "Missing on my server" up to date: the
+            // entries whose run kept no ISRC but the catalogue gave one since, then the artists Lidarr's
+            // list finds by name (remembered, so the folder's list has them too).
+            val server = Wanted.isServer(job.target.provider)
+            val wants = if (server) Wanted.list(env, store.data) else emptyList()
+            val todo = (unmatched.mapNotNull { it.isrcNorm } + wants.mapNotNull { it.isrc }).distinct().filter { MusicBrainz.known(env, it) == null }
+            if (todo.isNotEmpty()) {
+                var known = 0
+                for (isrc in todo.take(MB_PER_RUN)) if (MusicBrainz.recordings(env, isrc).isNotEmpty()) known++
+                env.log("musicbrainz", "${job.name}: $known of ${minOf(todo.size, MB_PER_RUN)} tracks not found known to MusicBrainz" +
+                    if (todo.size > MB_PER_RUN) ", ${todo.size - MB_PER_RUN} on the next runs" else "")
+            }
+            if (server && wants.isNotEmpty()) Wanted.lidarr(env, Wanted.list(env, store.data), budgetMs = LIDARR_NAMES_MS, log = false)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            env.log("musicbrainz", "${job.name}: not found tracks not looked up (${e.message?.take(120)})")
+        }
+    }
 
     /** What a run stopped by [kind] says; null when it is not the connection. */
     private fun netText(kind: NetError.Kind): String? = when (kind) {
@@ -334,7 +482,7 @@ class SyncEngine(
      * playlist's ids are its own lines, not a catalogue's.
      */
     private fun sameAccount(job: SyncJob, src: MusicProvider, dst: MusicProvider): Boolean =
-        (src.id == dst.id || sameCatalogue(src, dst)) && dst.serviceId != LocalFilesProvider.serviceId &&
+        (src.id == dst.id || sameCatalogue(src, dst) || spotifyChartIntoSpotify(job, src, dst)) && dst.serviceId != LocalFilesProvider.serviceId &&
             // Liked songs into saved albums asks for albums, not the same ids.
             MusicProvider.libraryKind(job.source.playlistId) == MusicProvider.libraryKind(job.target.playlistId)
 
@@ -346,6 +494,12 @@ class SyncEngine(
      */
     private fun sameCatalogue(src: MusicProvider, dst: MusicProvider): Boolean =
         src.serviceId == dst.serviceId && src.serviceId in GLOBAL_IDS
+
+    /** A Spotify chart carries Spotify's own track ids (trackUri): into a Spotify account each is its own match. */
+    private fun spotifyChartIntoSpotify(job: SyncJob, src: MusicProvider, dst: MusicProvider): Boolean =
+        src.serviceId == com.xlollx.songport.providers.ChartsProvider.SERVICE &&
+            job.source.playlistId?.let { com.xlollx.songport.providers.SpotifyCharts.isChart(it) } == true &&
+            dst.serviceId in setOf("spotify", "spotify_bridge")
 
     private val GLOBAL_IDS = setOf("spotify", "spotify_bridge", "ytm", "youtube", "deezer", "deezer_bridge", "tidal", "qobuz_web")
 
@@ -408,7 +562,7 @@ class SyncEngine(
         }
         val cover = info.imageUrl?.takeIf { it.isNotBlank() }
         if (cover != null && cover != latest.sourceCover) {
-            if (latest.sourceCover == null || !com.xlollx.songport.Features.coversOn(dst)) updated = updated.copy(sourceCover = cover)
+            if (latest.sourceCover == null || !latest.copyCover || !com.xlollx.songport.Features.coversOn(dst)) updated = updated.copy(sourceCover = cover)
             else runCatching { Covers.fetchJpeg(env, cover)?.let { dst.setPlaylistCover(env, targetId, it) } ?: error("no image") }
                 .onSuccess { updated = updated.copy(sourceCover = cover); env.log("engine", "${job.name}: new cover copied") }
                 .onFailure { env.log("engine", "${job.name}: cover not copied: ${it.message?.take(120)}") }
@@ -486,13 +640,16 @@ class SyncEngine(
         val srcTracks = allSource.filter { it.id !in ignoredIds && !store.isIgnored(src.id, it.id, dstKey) }
             .map { if (kind != null && it.kind.isEmpty()) it.copy(kind = kind) else it }
         val ignored = allSource.size - srcTracks.size
+        // Settings › Blocklist: never added here, whatever the source holds (one already on the target stays).
+        val block = Blocklist.checker(store.data.settings)
+        versionLooked -= dst.id; versionMarked -= dst.id
 
         var targetId = job.target.playlistId
         var targetCreated = false
         if (targetId == null) {
             if (!createTarget) {
                 // Anteprima senza destinazione: tutto cio' che si abbina verrebbe aggiunto.
-                return previewWithoutTarget(job, src, dst, srcTracks, ignored, notes, onProgress)
+                return previewWithoutTarget(job, src, dst, srcTracks, ignored, notes, onProgress, block)
             }
             onProgress(Progress(Progress.Step.CREATE_TARGET))
             // The source's own name, description and cover travel with the playlist, where the source has them to give.
@@ -518,7 +675,7 @@ class SyncEngine(
             // forget the playlist it has just made, and the next run would make a second one.
             store.flush()
             // Covers on the services added in 1.18 wait for it (Features).
-            val covers = com.xlollx.songport.Features.coversOn(dst)
+            val covers = job.copyCover && com.xlollx.songport.Features.coversOn(dst)
             val cover = info?.imageUrl ?: (if (covers) runCatching { src.playlists(env).firstOrNull { it.id == srcPlaylistId }?.imageUrl }.getOrNull() else null)
             if (covers && cover != null) runCatching { Covers.fetchJpeg(env, cover)?.let { dst.setPlaylistCover(env, created.id, it) } }
                 .onFailure { env.log("engine", "cover not set: ${it.message?.take(120)}") }
@@ -531,15 +688,18 @@ class SyncEngine(
         onProgress(Progress(Progress.Step.FETCH_TARGET))
         // A playlist created a moment ago is empty: skip the fetch (saves quota, and YouTube's Data API
         // may not even know the playlist yet).
-        val dstTracks = if (targetCreated) emptyList() else listing(job, dst, interactive, onWait) { readTarget(job, dst, targetId, onProgress, unattended, interactive, notes, dstDeclared) }
+        val check = TargetCheck()
+        val dstTracks = if (targetCreated) emptyList() else listing(job, dst, interactive, onWait) { readTarget(job, dst, targetId, onProgress, unattended, interactive, notes, dstDeclared, check) }
         if (!targetCreated) keepEntries(dst, targetId, dstTracks)
         val targetReadAt = if (targetCreated) 0L else System.currentTimeMillis()
         // Not where the server counts the entries it no longer lists (#95): those are repaired, not a page left out.
         val shrunkFrom = if (interactive && !targetCreated && !(dst.losesIds && dstDeclared > dstTracks.size)) shrunkFrom(job, targetId, dstTracks.size) else 0
-        val targetEmptied = shrunkFrom > 0 && libraryChanged(dst, dstTracks.size)
+        val targetEmptied = shrunkFrom > 0 && check.libraryChanged
         val dstById = dstTracks.associateBy { it.id }
         val index = Matcher.TrackIndex(dstTracks)
-        val matchPolicy = job.policy.on(dst)
+        // "Only clean" / "Only explicit" decides what is added, not what counts as already there:
+        // a song on the target in the other version is present, as before (nothing is removed for it).
+        val matchPolicy = job.policy.on(dst).copy(explicitOnly = false)
 
         // Half of a two-way pair that follows removals (the option is on both halves): the pair's
         // common state tells a track removed on one side from one added on the other.
@@ -585,6 +745,11 @@ class SyncEngine(
         // In the state and no longer on the target: removed there. Not added again; the other half
         // of the pair takes them off this side.
         val awaitingRemoval = ArrayList<Track>()
+        // Source tracks the blocklist keeps off the target: found so in the source, or once matched (the target's names).
+        val blockedSource = LinkedHashSet<String>()
+        val blockedFound = LinkedHashSet<String>()
+        // "Only clean" / "Only explicit": source tracks the target has only in the other version.
+        val noVersion = LinkedHashMap<String, Track>()
 
         val matchedDstIds = HashSet<String>()
         val newCache = HashMap<String, String>()
@@ -620,7 +785,7 @@ class SyncEngine(
         // nobody holds, or goes to the review. The same song twice in the source shares it, as ever.
         val holders = HashMap<String, Track>()
         val contested = ArrayList<Pair<Track, Track>>()
-        fun sameSong(a: Track, b: Track) = a.id == b.id || (a.isrcNorm != null && a.isrcNorm == b.isrcNorm) || Wanted.titleKey(a) == Wanted.titleKey(b)
+        fun sameSong(a: Track, b: Track) = a.id == b.id || (a.isrcNorm != null && a.isrcNorm == b.isrcNorm && Matcher.idTrusted(a, b)) || Wanted.titleKey(a) == Wanted.titleKey(b)
         fun chosen(t: Track) = store.hasDecision(src.id, t.id, dstKey)
         /** What [t] was given so far, taken back: another source track holds its song now. */
         fun release(t: Track) {
@@ -677,6 +842,9 @@ class SyncEngine(
                 presentLinks[s.id] = linked
             } else if (s.id in linkedFromSrc && !addedSince(s)) {
                 awaitingRemoval += s
+            } else if (block.blocks(s)) {
+                // On the blocklist and not on the target: not searched, not added.
+                blockedSource += s.id
             } else if (queued.add(s.id)) toSearch += s
         }
         if (awaitingRemoval.isNotEmpty()) {
@@ -729,6 +897,14 @@ class SyncEngine(
                 // edition): by ISRC or by name it counts as present, and nothing is added twice.
                 val present = dstById[found.id] ?: if (found.id in matchedDstIds || unlistedPresent(found.id)) found else if (alike) index.best(found) else null
                 val target = present ?: found
+                if (present == null && block.blocks(found)) {
+                    // Not remembered as a match: a remembered one comes back with the source's names only
+                    // (rehydrate), and the target's names that made it blocked would be lost next run.
+                    blockedFound += s.id
+                    return
+                }
+                // Same account, or a match of before: the version it is decides, unless the user chose it.
+                if (present == null && Matcher.otherVersion(found, job.policy) && !chosen(s)) { noVersion[s.id] = s; return }
                 if (contest && !claim(s, target)) return
                 // Added by the last run and still not listed: the service took it and shows it
                 // elsewhere, or not at all. Present, not added again (and not counted) on every run.
@@ -743,8 +919,28 @@ class SyncEngine(
                 }
                 // Salvataggio progressivo: un errore a meta' strada non butta via le ricerche fatte.
                 if (newCache.size % 100 == 0) store.putMatches(newCache - unsure, auto = true)
-            } else unmatched += s
+            } else if (onlyOtherVersion(dst, s, job.policy)) noVersion[s.id] = s else unmatched += s
         }
+        // The metadata of every run, whatever the target: the tracks about to be searched that carry
+        // no ISRC get the catalogue's (with album and length where missing), kept on them for the
+        // matching, the not found and every list made from those. Failing, the run goes on as before.
+        // Not from one personal server to another (titles of one's own files stay off Deezer), nor for a
+        // library's file going to a server that finds it by its path (the file is the song).
+        if (!direct && IsrcOracle.enabled && store.data.settings.isrcLookup && !(Wanted.isServer(src.id) && Wanted.isServer(dst.id))) {
+            val need = toSearch.indices.filter { i ->
+                toSearch[i].isrc == null && toSearch[i].kind.isEmpty() && store.cachedMatch(src.id, toSearch[i].id, dstKey) == null &&
+                    !(dst.matchesByPath && toSearch[i].path != null)
+            }
+            if (need.isNotEmpty()) try {
+                IsrcOracle.enrichAll(env, need.map { toSearch[it] }, ISRC_PER_RUN) { d, t -> onProgress(Progress(Progress.Step.MATCHING, d, t)) }
+                    .forEachIndexed { j, t -> toSearch[need[j]] = t }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                env.log("isrc", "${job.name}: no metadata from Deezer's catalogue (${e.message?.take(120)}): matching by name")
+            }
+        }
+        toSearch.forEach { otherVersionOnly.remove(versionKey(dst, it)) }
         val interrupted = searchMissing(src, dst, targetId, toSearch, job.policy, onProgress, direct) { s, found, score ->
             searched++
             SyncState.item(
@@ -790,9 +986,18 @@ class SyncEngine(
                 env.log("engine", "${job.name}: \"$s\" found only the song \"${holders[song.id] ?: "another track"}\" holds on ${dst.displayName}: to review")
             }
         }
+        // #94: two songs of the source that end as one song of the target leave it one shorter than the
+        // source ("42 of 50"): said, not left to be found out. (Different songs never share one, see above.)
+        val shared = presentLinks.size + addingLinks.size - (presentLinks.values + addingLinks.values).toSet().size
+        if (shared > 0) {
+            notes += str("note_shared_songs", shared, dst.displayName)
+            env.log("engine", "${job.name}: $shared ${tracksWord(shared)} of the source share a song with another one on ${dst.displayName}")
+        }
         // Il servizio ha smesso di rispondere (limiti, sessione): si applica quanto trovato finora e
         // la prossima esecuzione riparte dalla cache, senza rifare le ricerche.
         if (interrupted != null) notes += str("note_search_interrupted", searched, toSearch.size, interrupted)
+        val blocked = blockedSource.size + (blockedFound - blockedSource).size
+        notes += filterNotes(job, dst, blocked, noVersion.values)
         if (unlistedAfterAdd.isNotEmpty()) {
             // Remembered as the tracks the service refuses as duplicates are: for a month, then tried
             // once more, so one the user removed on the target in the meantime comes back.
@@ -947,7 +1152,8 @@ class SyncEngine(
         )
         if (twoWay != null && twoWay.first && twoWay.complete) notes += str("note_two_way_started")
         // Copying ratings: each rated source song with the target track it matches, listed or about to be added.
-        val rated = if (!job.copyRatings || RatingWriter.of(dst) == null) emptyList() else srcTracks.mapNotNull { s ->
+        val rated = if (!job.copyRatings || RatingWriter.of(dst) == null) emptyList() else srcTracks.mapNotNull { t ->
+            val s = withComputedRating(job, t)
             if (s.kind.isNotEmpty() || (s.rating <= 0 && s.albumRating <= 0)) return@mapNotNull null
             val id = presentLinks[s.id] ?: addingLinks[s.id] ?: return@mapNotNull null
             (dstById[id] ?: toAdd[id])?.let { s to it }
@@ -964,7 +1170,7 @@ class SyncEngine(
             twoWay = twoWay, targetReadAt = targetReadAt, targetVersion = targetVersion, duplicates = duplicates, reviewAsked = reviewAsked,
             targetPlaylistId = targetId,
             sourceCount = srcTracks.size,
-            alreadyPresent = srcTracks.size - srcTracks.count { it.id in queued } - awaitingRemoval.size,
+            alreadyPresent = srcTracks.size - srcTracks.count { it.id in queued } - awaitingRemoval.size - srcTracks.count { it.id in blockedSource },
             toAdd = toAdd.values.toList(),
             toRemove = toRemove,
             unmatched = unmatched,
@@ -980,7 +1186,29 @@ class SyncEngine(
             searchInterrupted = interrupted != null,
             targetShrunkFrom = shrunkFrom,
             targetEmptied = targetEmptied,
+            rebuild = check.rebuild,
+            blocked = blocked,
+            noVersion = noVersion.values.toList(),
         )
+    }
+
+    /**
+     * The lines a run says about what the blocklist kept out ([blocked]) and, with "Only clean" /
+     * "Only explicit", about the songs the target has only in the other version ([noVersion]) or a
+     * target that marks no song either way.
+     */
+    private fun filterNotes(job: SyncJob, dst: MusicProvider, blocked: Int, noVersion: Collection<Track>): List<String> {
+        val out = ArrayList<String>()
+        if (blocked > 0) {
+            out += str("note_blocked", blocked)
+            env.log("engine", "${job.name}: $blocked ${tracksWord(blocked)} on the blocklist, not added")
+        }
+        if (noVersion.isNotEmpty()) {
+            out += str(if (job.policy.explicit > 0) "note_no_explicit_version" else "note_no_clean_version", noVersion.size, dst.displayName, named(noVersion, 5))
+            env.log("engine", "${job.name}: ${noVersion.size} ${tracksWord(noVersion.size)} only in the other version on ${dst.displayName}: ${named(noVersion)}")
+        }
+        if (job.policy.versionOnly && dst.id in versionLooked && dst.id !in versionMarked) out += str("note_version_unmarked", dst.displayName)
+        return out
     }
 
     /**
@@ -990,9 +1218,21 @@ class SyncEngine(
      * be added again, thousands of writes the service may hold against the account.
      */
     private fun shrunkFrom(job: SyncJob, targetId: String, now: Int): Int {
-        val last = store.data.reports.firstOrNull { it.jobId == job.id && !it.partial && it.error == null && it.targetId == targetId } ?: return 0
+        val last = lastGoodRun(job, targetId) ?: return 0
         val expected = last.targetCount + last.added - last.removed
         return if (expected >= SHRINK_MIN && now * 2 < expected) expected else 0
+    }
+
+    /** The last run of [job] that wrote [targetId] and ended well, the scale of the size check. */
+    private fun lastGoodRun(job: SyncJob, targetId: String): SyncReport? =
+        store.data.reports.firstOrNull { it.jobId == job.id && !it.partial && it.error == null && it.targetId == targetId }
+
+    /** What [readTarget] made of a target far smaller than the last run left it. */
+    private class TargetCheck {
+        /** Its server's library changed: the playlist lost entries with their songs' old ids ([libraryChanged]). */
+        var libraryChanged = false
+        /** Such a playlist let through by the user's confirmation: the run rebuilds it in the source's order. */
+        var rebuild = false
     }
 
     /**
@@ -1003,6 +1243,7 @@ class SyncEngine(
     private suspend fun readTarget(
         job: SyncJob, dst: MusicProvider, targetId: String, onProgress: (Progress) -> Unit,
         unattended: Boolean, interactive: Boolean, notes: MutableList<String>, declared: Int = -1,
+        check: TargetCheck = TargetCheck(),
     ): List<Track> {
         val first = patient(onProgress, dst) { dst.tracks(env, targetId) }
         val expected = shrunkFrom(job, targetId, first.size)
@@ -1018,24 +1259,41 @@ class SyncEngine(
             env.log("engine", "${job.name}: ${dst.displayName} counts $declared entries and lists ${best.size}: the others lead to no song any more")
             return best
         }
-        // Not a page left out: the server's library changed (files moved, imported anew) and the
+        // Not a page left out: the server's library changed (files moved, renamed, converted) and the
         // playlist's entries went with the old ids. Said so; running anyway rebuilds it.
-        val emptied = libraryChanged(dst, best.size)
+        val changed = libraryChanged(job, dst, targetId, best.size)
+        check.libraryChanged = changed
+        // All gone, or in part (some left): the words differ, the rebuild is the same. At least
+        // SHRINK_MIN / 2 are gone here, so the count is never one.
+        val changedText = if (best.isEmpty()) str("error_target_library_changed", dst.displayName)
+            else str("error_target_library_changed_part", dst.displayName, expected - best.size)
         if (interactive) {
-            notes += if (emptied) str("error_target_library_changed", dst.displayName) else str("note_target_shrunk", dst.displayName, best.size, expected)
+            notes += if (changed) changedText else str("note_target_shrunk", dst.displayName, best.size, expected)
             return best
         }
         if (!unattended && store.takeTargetShrinkConfirmation(job.id)) {
-            env.log("engine", "${job.name}: ${best.size} tracks on ${dst.displayName} instead of $expected, run anyway as confirmed in the preview")
+            env.log("engine", "${job.name}: ${best.size} tracks on ${dst.displayName} instead of $expected, run anyway as confirmed in the preview" +
+                if (changed) ": rebuilt in the source's order" else "")
+            check.rebuild = changed
             return best
         }
         env.log("engine", "${job.name}: stopped, ${dst.displayName} lists ${best.size} tracks twice, the last run left $expected; nothing written")
-        if (emptied) throw TargetShrunkException(str("error_target_library_changed", dst.displayName), expected, emptied = true)
+        if (changed) throw TargetShrunkException(changedText, expected, emptied = true)
         throw TargetShrunkException(str("error_target_shrunk", dst.displayName, best.size, expected), expected)
     }
 
-    /** A personal server whose ids change lists nothing of a playlist that had songs: its library changed, the songs did not go. */
-    private fun libraryChanged(dst: MusicProvider, listed: Int): Boolean = dst.losesIds && listed == 0
+    /**
+     * A personal server whose ids change, listing far fewer of the playlist's entries than the last
+     * run left: its library changed and the entries went with the songs' old ids, when it lists none
+     * at all, or when it says it scanned its library ([MusicProvider.lastScan]) after that run started
+     * (files converted, renamed, moved). Without a newer scan a short listing stays a suspect answer.
+     */
+    private suspend fun libraryChanged(job: SyncJob, dst: MusicProvider, targetId: String, listed: Int): Boolean {
+        if (!dst.losesIds) return false
+        if (listed == 0) return true
+        val since = lastGoodRun(job, targetId)?.startedEpoch ?: return false
+        return lastScan(dst) > since
+    }
 
     /**
      * A whole listing on [p], noted in [ServiceReads] when its connector reads one playlist at a time:
@@ -1057,32 +1315,44 @@ class SyncEngine(
     /** Anteprima quando la destinazione non esiste ancora: si cerca tutto, non si crea niente. */
     private suspend fun previewWithoutTarget(
         job: SyncJob, src: MusicProvider, dst: MusicProvider, srcTracks: List<Track>,
-        ignored: Int, notes: List<String>, onProgress: (Progress) -> Unit,
+        ignored: Int, notes: List<String>, onProgress: (Progress) -> Unit, block: Blocklist.Checker,
     ): SyncPlan {
         val toAdd = LinkedHashMap<String, Track>()
         val unmatched = ArrayList<Track>()
+        val blocked = LinkedHashSet<String>()
+        val noVersion = LinkedHashMap<String, Track>()
+        // Stars only (#102): the rated songs are the ones to look for, each with the match its stars go to.
+        val rated = ArrayList<Pair<Track, Track>>()
+        val looked = if (!job.starsOnly) srcTracks else srcTracks.map { withComputedRating(job, it) }
+            .filter { it.kind.isEmpty() && (it.rating > 0 || it.albumRating > 0) }
+        val wanted = looked.filter { s -> !block.blocks(s).also { if (it) blocked += s.id } }
+        wanted.forEach { otherVersionOnly.remove(versionKey(dst, it)) }
         val uncertain = ArrayList<MatchReview>()
         val newCache = HashMap<String, String>()
         // Kept as it goes and when the preview is left half way: the sync then starts from what was found.
         try {
-            searchMissing(src, dst, null, srcTracks, job.policy, onProgress, sameAccount(job, src, dst)) { s, found, score ->
-                if (found != null) {
-                    toAdd[found.id] = found
+            searchMissing(src, dst, null, wanted, job.policy, onProgress, sameAccount(job, src, dst)) { s, found, score ->
+                if (found != null && block.blocks(found)) blocked += s.id
+                else if (found != null && Matcher.otherVersion(found, job.policy) && !store.hasDecision(src.id, s.id, dst.id)) noVersion[s.id] = s
+                else if (found != null) {
+                    if (job.starsOnly) rated += s to found else toAdd[found.id] = found
                     // Unsure matches stay out of the cache: the run reviews them unless the preview settles them.
                     if (score != null && score < job.policy.reviewThreshold) uncertain += MatchReview(s, found, score)
                     else {
                         newCache[FileStore.cacheKey(src.id, s.id, dst.id)] = found.id
                         if (newCache.size % 25 == 0) store.putMatches(HashMap(newCache), auto = true)
                     }
-                } else unmatched += s
+                } else if (onlyOtherVersion(dst, s, job.policy)) noVersion[s.id] = s else unmatched += s
             }
         } finally {
             store.putMatches(newCache, auto = true)
         }
         return SyncPlan(
-            targetPlaylistId = "", sourceCount = srcTracks.size, alreadyPresent = 0,
+            targetPlaylistId = "", sourceCount = looked.size, alreadyPresent = 0, rated = rated,
             toAdd = toAdd.values.toList(), toRemove = emptyList(), unmatched = unmatched,
-            ignored = ignored, uncertain = uncertain, notes = notes, newMatches = newCache, targetCreated = false,
+            ignored = ignored, uncertain = uncertain, notes = notes + filterNotes(job, dst, blocked.size, noVersion.values),
+            newMatches = newCache, targetCreated = false,
+            blocked = blocked.size, noVersion = noVersion.values.toList(),
         )
     }
 
@@ -1157,7 +1427,9 @@ class SyncEngine(
             val results: List<Result<Pair<Track?, Double?>>> = coroutineScope {
                 chunk.map { s ->
                     async {
-                        val cached = store.cachedMatch(src.id, s.id, dstKey)
+                        // "Only clean" / "Only explicit": a match of before may be the other version (a cached id
+                        // says nothing of it), so it is searched again; one the user chose stays theirs.
+                        val cached = store.cachedMatch(src.id, s.id, dstKey)?.takeUnless { policy.versionOnly && !store.hasDecision(src.id, s.id, dstKey) }
                         if (direct && s.id.isNotBlank()) {
                             // Source and target on the same account: the track is the source's own, nothing to search.
                             Result.success<Pair<Track?, Double?>>(s.copy(itemId = null) to null)
@@ -1280,7 +1552,8 @@ class SyncEngine(
                         found != null && score == null -> tally.saved()
                         else -> tally.searched(s, found)
                     }
-                    if (found == null && score != MISS_SCORE) misses += FileStore.cacheKey(src.id, s.id, dstKey)
+                    // Only the other version found is not a miss: the song is there, another sync may want it.
+                    if (found == null && score != MISS_SCORE && !onlyOtherVersion(dst, s, policy)) misses += FileStore.cacheKey(src.id, s.id, dstKey)
                     if (misses.size >= 50) saveMisses()
                     onResult(s, found, if (score == MISS_SCORE) null else score)
                 }
@@ -1362,10 +1635,24 @@ class SyncEngine(
     /** [this] for matching on [dst]: a personal server's titles may be its files' names ([MatchPolicy.fileNames]). */
     private fun MatchPolicy.on(dst: MusicProvider): MatchPolicy = if (Wanted.isServer(dst.id)) copy(fileNames = true) else this
 
+    /** The destination's own track for a link of [s] to its service (exact id: score 1.0), or null. */
+    private suspend fun byLink(dst: MusicProvider, s: Track): Matcher.Scored? {
+        if (s.links.isEmpty() || s.kind.isNotEmpty()) return null
+        for (link in s.links) {
+            val ref = TrackLinks.parse(link)?.takeIf { TrackLinks.matches(it.service, dst.serviceId) } ?: continue
+            val t = try { dst.track(env, ref.trackId) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null } ?: continue
+            return Matcher.Scored(t, 1.0)
+        }
+        return null
+    }
+
     private suspend fun searchScored(dst: MusicProvider, targetId: String?, source: Track, given: MatchPolicy, exclude: Set<String> = emptySet()): Matcher.Scored? {
         val policy = given.on(dst)
         // A show known by its feed (an OPML file) gets its publisher from Apple's directory: the target's shows of one name tell apart by it.
         val s = withMbids(dst, if (source.kind == Track.KIND_PODCAST && dst.serviceId != LocalFilesProvider.serviceId) Podcasts.enrich(env, source) else source)
+        // A source that names the very song on the destination's service (Tunefind's store links):
+        // asked by id, an exact match; when it is not there, the search goes on as for any track.
+        byLink(dst, s)?.let { return it }
         var runnerUp: Matcher.Scored? = null
         var sawCandidates = false
         var sawTags = false
@@ -1374,16 +1661,25 @@ class SyncEngine(
             val found = if (exclude.isEmpty()) all else all.filter { it.id !in exclude }
             if (found.isNotEmpty()) sawCandidates = true
             if (found.any { it.mbids.isNotEmpty() }) sawTags = true
-            val best = Matcher.bestScored(against, found, 0.0, policy) ?: return null
-            if (best.score >= policy.acceptThreshold) return best
+            if (policy.versionOnly && found.isNotEmpty()) {
+                versionLooked += dst.id
+                if (found.any { Matcher.explicitOf(it) != null }) versionMarked += dst.id
+            }
+            val best = Matcher.bestScored(against, found, 0.0, policy)
+            if (best != null && best.score >= policy.acceptThreshold) return best.also { otherVersionOnly.remove(versionKey(dst, s)) }
+            // "Only clean" / "Only explicit": the song is there, in the other version only. Not a miss, and not taken.
+            if (policy.versionOnly) Matcher.bestScored(against, found, policy.acceptThreshold, policy.copy(explicitOnly = false))
+                ?.takeIf { Matcher.otherVersion(it.track, policy) }?.let { otherVersionOnly[versionKey(dst, s)] = it.track }
+            if (best == null) return null
             if (best.score > (runnerUp?.score ?: 0.0)) runnerUp = best
             return null
         }
         try {
             // No ISRC on the source (web routes, files) but a target that searches by it: ask the
             // catalogue oracle once, and the first search asks for the exact recording.
+            // Most tracks come here with it already (see plan); marked as looked up, never the service's own.
             val withIsrc = if (s.isrc == null && s.kind.isEmpty() && dst.searchesByIsrc && dst.serviceId != "deezer" && store.data.settings.isrcLookup)
-                IsrcOracle.find(env, s)?.let { s.copy(isrc = it) } ?: s else s
+                IsrcOracle.enrich(env, s) else s
             // An artist written in another script than Latin, or met so in what comes back: their other
             // names from MusicBrainz, so 周杰倫 and Jay Chou are one artist (#81). Once per artist.
             suspend fun learned(found: List<Track>): List<Track> { if (Features.v2) ArtistAliases.learnFor(env, s, found); return found }
@@ -1393,6 +1689,13 @@ class SyncEngine(
             // artist would only repeat those requests.
             fun key(t: Track) = if (dst.searchesTitleOnly) t.kind + "|" + Matcher.searchTitle(t.title) else query(t)
             val tried = hashSetOf(key(s))
+            // A library's file on the server that holds it (#103): its tags may be empty there, the
+            // song then named after the file ("[BYT2mp3.info] - Never Grow Up (256kbps)"). The file's
+            // name is asked once, before the other forms of the title; the same path is the song.
+            if (dst.matchesByPath && s.kind.isEmpty()) PathMatch.stem(s.path)?.let { stem ->
+                val byFile = s.copy(title = stem, artists = emptyList(), album = "", isrc = null, mbids = emptyList())
+                if (tried.add(key(byFile))) consider(dst.searchFor(env, byFile, targetId))?.let { return it }
+            }
             val title = Matcher.searchTitle(s.title)
             val first = s.artists.firstOrNull()?.let { Matcher.searchArtist(it) }?.takeIf { it.isNotBlank() }
             // "Calvin Harris, Dua Lipa" in one artist field: the first name alone, before the title alone.
@@ -1476,6 +1779,7 @@ class SyncEngine(
         // the queue (the app's, WorkManager's, the server's retry) starts it again with the connection.
         // So does a personal server that answers at neither of its addresses (off, or the VPN not on).
         var dnsFailures = 0
+        var dnsRetries = 0
         while (true) {
             try {
                 return block()
@@ -1493,15 +1797,24 @@ class SyncEngine(
                     // servizio, si riprova con attese crescenti.
                     // Not when the device knows it is offline: the run stops at once, and starts again
                     // when the connection is back (the app's queue, WorkManager's or the server's retry).
-                    (isTransientNetwork(e.message) || NetError.isNetwork(e)) && networkRetries < NETWORK_RETRY_SECONDS.size && !NetError.knownOffline() &&
-                        (!givesUpSoon(e) || ++dnsFailures < DNS_ATTEMPTS) -> {
-                        val seconds = NETWORK_RETRY_SECONDS[networkRetries++]
-                        val attempts = if (givesUpSoon(e)) maxOf(DNS_ATTEMPTS, networkRetries + 1) else NETWORK_RETRY_SECONDS.size + 1
-                        env.log("engine", "network hiccup: ${e.message?.take(120)}; retrying in ${seconds}s (attempt ${networkRetries + 1} of $attempts)")
+                    (isTransientNetwork(e.message) || NetError.isNetwork(e)) && !NetError.knownOffline() && when {
+                        NetError.bothDown(e) != null -> ++dnsFailures < DNS_ATTEMPTS
+                        isUnresolved(e) -> dnsRetries < DNS_RETRY_SECONDS.size
+                        else -> networkRetries < NETWORK_RETRY_SECONDS.size
+                    } -> {
+                        val both = NetError.bothDown(e) != null
+                        val dns = !both && isUnresolved(e)
+                        val seconds = if (dns) DNS_RETRY_SECONDS[dnsRetries++] else NETWORK_RETRY_SECONDS.getOrElse(networkRetries++) { 0 }
+                        val attempts = when { both -> DNS_ATTEMPTS; dns -> DNS_RETRY_SECONDS.size + 1; else -> NETWORK_RETRY_SECONDS.size + 1 }
+                        val attempt = when { both -> dnsFailures + 1; dns -> dnsRetries + 1; else -> networkRetries + 1 }
+                        env.log("engine", "network hiccup: ${e.message?.take(120)}; retrying in ${seconds}s (attempt $attempt of $attempts)")
                         val name = service?.displayName.orEmpty()
+                        // The network changing meanwhile (a new Wi-Fi, data back) cuts the wait short.
+                        val seen = NetworkChanged.version
                         for (s in 1..seconds) {
-                            onProgress(Progress(Progress.Step.NETWORK_RETRY, s, seconds, name, networkRetries + 1, attempts))
-                            kotlinx.coroutines.delay(1000)
+                            if (NetworkChanged.version != seen) { env.log("engine", "network changed: retrying now"); break }
+                            onProgress(Progress(Progress.Step.NETWORK_RETRY, s, seconds, name, attempt, attempts))
+                            kotlinx.coroutines.delay(RETRY_TICK_MS)
                         }
                     }
                     else -> throw e
@@ -1550,8 +1863,6 @@ class SyncEngine(
     private fun declaredWait(msg: String?): Int? =
         Regex("retry in (\\d+) s", RegexOption.IGNORE_CASE).find(msg ?: "")?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(5, 1800)
 
-    /** A failure tried again only [DNS_ATTEMPTS] times: a name that does not resolve, a server that answers at neither address. */
-    private fun givesUpSoon(e: Throwable): Boolean = isUnresolved(e) || NetError.bothDown(e) != null
 
     /** The service's name did not resolve (no DNS: the connection is not there yet, or gone). */
     private fun isUnresolved(e: Throwable): Boolean {
@@ -1561,7 +1872,8 @@ class SyncEngine(
             if (t is java.net.UnknownHostException) return true
             val m = t.message.orEmpty()
             if (m.contains("Unable to resolve host", true) || m.contains("UnknownHostException", true) ||
-                m.contains("No address associated with hostname", true) || m.contains("Temporary failure in name resolution", true)) return true
+                m.contains("No address associated with hostname", true) || m.contains("Temporary failure in name resolution", true) ||
+                m.contains("ERR_NAME_NOT_RESOLVED", true) || m.contains("ERR_INTERNET_DISCONNECTED", true) || m.contains("ERR_ADDRESS_UNREACHABLE", true)) return true
             if (t.cause === t) break
             t = t.cause
         }
@@ -1738,10 +2050,33 @@ class SyncEngine(
                             limitedWhy = e.message ?: e.javaClass.simpleName
                             break
                         }
-                        // Un blocco fallito (id non piu' valido, ecc.): riprova brano per brano.
-                        for ((i, t) in chunk.withIndex()) {
+                        // Un blocco fallito (id non piu' valido, ecc.): riprova brano per brano. The service
+                        // may have taken part of the block, or all of it, before the error (YouTube one by one,
+                        // TIDAL by 20, a timeout or a 5xx after the write): the target is read first and only
+                        // what it does not hold is tried. Not read: nothing is tried, the block waits for the
+                        // next run, which reads the target anyway.
+                        val retry = try {
+                            val fresh = patient(onProgress, dst) { dst.tracks(env, targetId) }
+                            val ids = fresh.mapTo(HashSet()) { it.id }
+                            val index = Matcher.TrackIndex(fresh)
+                            val (took, missing) = chunk.partition { it.id in ids || index.best(it) != null }
+                            if (took.isNotEmpty()) {
+                                env.log("engine", "${job.name}: ${dst.displayName} failed a block of ${chunk.size} (${describe(e)}) after taking ${took.size}: not added again")
+                                added += took.size
+                                addedList += took
+                                took.forEach { SyncState.item(job.id, SyncState.LiveItem(it.live(), null, SyncState.Outcome.ADDED)) }
+                            }
+                            missing
+                        } catch (e2: kotlinx.coroutines.CancellationException) {
+                            throw e2
+                        } catch (e2: Exception) {
+                            env.log("engine", "${job.name}: a block of ${chunk.size} failed on ${dst.displayName} (${describe(e)}) and the target could not be read again (${describe(e2)}): left for the next run")
+                            if (NetError.isOffline(e2)) offline = true else notAdded += chunk
+                            break
+                        }
+                        for ((i, t) in retry.withIndex()) {
                             if (addStopped != null || offline) break
-                            if (limitedWhy != null) { notAdded += chunk.subList(i, chunk.size); break }
+                            if (limitedWhy != null) { notAdded += retry.subList(i, retry.size); break }
                             try {
                                 if (t.id in dst.addTracksReportingPresent(env, targetId, listOf(t))) {
                                     alreadyThere += t
@@ -1760,7 +2095,7 @@ class SyncEngine(
                                     break
                                 }
                                 if (e2 is com.xlollx.songport.model.AddsLimited || isAddLimit(e2)) {
-                                    notAdded += chunk.subList(i, chunk.size)
+                                    notAdded += retry.subList(i, retry.size)
                                     limitedWhy = (e2 as? com.xlollx.songport.model.AddsLimited)?.why ?: e2.message ?: e2.javaClass.simpleName
                                     break
                                 }
@@ -1775,7 +2110,7 @@ class SyncEngine(
                                     // (a session gone mid-run; a few bad ids in a row are not that many). Adding
                                     // stops with its answer as the run's error; what was not tried is left over.
                                     addStopped = e2.message ?: e2.javaClass.simpleName
-                                    notAdded += chunk.subList(i + 1, chunk.size)
+                                    notAdded += retry.subList(i + 1, retry.size)
                                     env.log("engine", "${job.name}: adding stopped, ${dst.displayName} refused $singleFails tracks in a row: ${addStopped?.take(300)}")
                                 }
                             }
@@ -1899,7 +2234,9 @@ class SyncEngine(
             val onTarget = addedList.mapTo(HashSet()) { it.id } + alreadyThere.map { it.id }
             ratingsSet = copyRatings(job, writer, dst, plan.rated.filter { (_, d) -> d.id !in adding || d.id in onTarget }, notes, onProgress)
         }
-        if (!offline && job.keepOrder && !job.archive && com.xlollx.songport.Features.reorderOn(dst) && !MusicProvider.isLibrary(targetId) && plan.sourceOrder.isNotEmpty()) {
+        // A playlist rebuilt after its server's library changed goes back in the source's order, the
+        // option or not: the songs found again would otherwise sit after the entries that were left.
+        if (!offline && (plan.rebuild || job.keepOrder && !job.archive) && com.xlollx.songport.Features.reorderOn(dst) && !MusicProvider.isLibrary(targetId) && plan.sourceOrder.isNotEmpty()) {
             alignOrder(src, dst, targetId, plan.sourceOrder, notes, onProgress)
         }
         val reviews = provisional?.reviewTracks ?: plan.uncertain
@@ -1927,6 +2264,8 @@ class SyncEngine(
             sourceEmpty = plan.sourceCount == 0 && plan.ignored == 0,
             notAdded = notAdded.map { it.toString() },
             ratingsSet = ratingsSet,
+            blocked = plan.blocked,
+            noVersion = plan.noVersion,
         )
     }
 
@@ -2049,6 +2388,48 @@ class SyncEngine(
         return set
     }
 
+    /**
+     * The run of a stars-only sync ([SyncJob.starsOnly], #102): no playlist is touched; the stars of
+     * the rated songs the plan found go on the target as [copyRatings] sets them. Songs known only
+     * by a saved match take their album and current stars from the server's whole listing, read
+     * once where it gives one, rather than from a call per song.
+     */
+    private suspend fun applyStars(job: SyncJob, plan: SyncPlan, started: Long, reportId: String, onProgress: (Progress) -> Unit): SyncReport {
+        val dst = providers(job).second
+        val notes = ArrayList(plan.notes)
+        val writer = RatingWriter.of(dst)
+        var set = 0
+        if (writer != null && plan.rated.isNotEmpty()) {
+            val listed = if (plan.rated.count { it.second.albumId == null } < STARS_LISTING_FROM) emptyMap() else try {
+                patient(onProgress, dst) { dst.librarySongs(env) }.associateBy { it.id }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
+                env.log("engine", "${job.name}: ${dst.displayName}'s songs not listed (${e.message?.take(120)}): asked one by one"); emptyMap()
+            }
+            set = copyRatings(job, writer, dst, plan.rated.map { (s, d) -> s to (if (d.albumId == null) listed[d.id] ?: d else d) }, notes, onProgress)
+        }
+        // What the person already settled from the provisional report does not come back.
+        val unmatched = ArrayList(plan.unmatched)
+        val provisional = store.report(reportId)?.takeIf { it.partial }
+        if (provisional != null) provisional.unmatchedTracks.map { it.id }.toHashSet().let { open -> unmatched.retainAll { it.id in open } }
+        val reviews = provisional?.reviewTracks ?: plan.uncertain
+        return SyncReport(
+            id = reportId, jobId = job.id, jobName = job.name, startedEpoch = started, durationMs = System.currentTimeMillis() - started,
+            sourceCount = plan.sourceCount, unmatched = unmatched.map { it.toString() }, unmatchedTracks = unmatched, ignored = plan.ignored,
+            reviewTracks = reviews, notes = notes, suggestions = suggestionsFor(unmatched), absent = unmatched.filter { it.id in absent }.map { it.id },
+            searchInterrupted = plan.searchInterrupted, ratingsSet = set, blocked = plan.blocked, noVersion = plan.noVersion,
+        )
+    }
+
+    /** A stars-only sync's song settled by hand ([SyncJob.starsOnly]): its stars now, not at the next run. Never an error. */
+    private suspend fun starsNow(job: SyncJob, dst: MusicProvider, source: Track, chosen: Track) {
+        val stars = withComputedRating(job, source).rating
+        val writer = RatingWriter.of(dst) ?: return
+        if (!job.starsOnly || stars <= 0) return
+        try { writer.setSongRating(env, chosen.id, stars) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
+            env.log("engine", "${job.name}: stars not set on ${dst.displayName} now (${e.message?.take(120)}): on the next run")
+        }
+    }
+
     // ------------------------------------------------------------------ revisione abbinamenti
 
     /** L'abbinamento incerto va bene: resta in cache, sparisce dalla lista da rivedere. */
@@ -2058,7 +2439,7 @@ class SyncEngine(
     fun confirmMatches(reportId: String, reviews: Collection<MatchReview>) {
         if (reviews.isEmpty()) return
         store.report(reportId)?.let { store.job(it.jobId) }?.let { job ->
-            decided(job.source.provider, side(job.target.provider, job), reviews.associate { it.source.id to ReviewDecision(DecisionKind.KEEP, it.chosen.id, System.currentTimeMillis()) })
+            decided(job.source.provider, side(job.target.provider, job), reviews.associate { it.source.id to ReviewDecision(DecisionKind.KEEP, it.chosen.id, System.currentTimeMillis(), Named.of(it.source), Named.of(it.chosen)) })
         }
         dropReviews(reportId, reviews)
     }
@@ -2086,10 +2467,10 @@ class SyncEngine(
     suspend fun discardMatches(job: SyncJob, reportId: String?, reviews: Collection<MatchReview>): Int {
         if (reviews.isEmpty()) return 0
         val (src, dst) = providers(job)
-        val targetId = job.target.playlistId ?: throw ProviderException("No target playlist")
+        val targetId = job.target.playlistId ?: if (job.starsOnly) null else throw ProviderException("No target playlist")
         val leaving = reviews.map { it.source.id }.toHashSet()
         var removed = 0
-        if (dst.canRemoveTracks) {
+        if (dst.canRemoveTracks && targetId != null) {
             val wrong = reviews.map { it.chosen.id }.filter { id ->
                 store.sourcesMatchedTo(src.id, side(dst.id, job), id).all { it in leaving }
             }.toHashSet()
@@ -2106,12 +2487,15 @@ class SyncEngine(
      */
     suspend fun replaceMatch(job: SyncJob, reportId: String?, review: MatchReview, chosen: Track) {
         val (src, dst) = providers(job)
-        val targetId = job.target.playlistId ?: throw ProviderException("No target playlist")
-        if (dst.canRemoveTracks) removeEntries(dst, targetId, listOf(review.chosen))
-        dst.addTracks(env, targetId, listOf(chosen))
-        wroteTo(dst, targetId)
+        val targetId = job.target.playlistId ?: if (job.starsOnly) null else throw ProviderException("No target playlist")
+        if (targetId != null) {
+            if (dst.canRemoveTracks) removeEntries(dst, targetId, listOf(review.chosen))
+            dst.addTracks(env, targetId, listOf(chosen))
+            wroteTo(dst, targetId)
+        }
+        starsNow(job, dst, review.source, chosen)
         store.putMatches(mapOf(FileStore.cacheKey(src.id, review.source.id, side(dst.id, job)) to chosen.id))
-        decided(src.id, side(dst.id, job), mapOf(review.source.id to ReviewDecision(DecisionKind.MATCH, chosen.id, System.currentTimeMillis())))
+        decided(src.id, side(dst.id, job), mapOf(review.source.id to ReviewDecision(DecisionKind.MATCH, chosen.id, System.currentTimeMillis(), Named.of(review.source), Named.of(chosen))))
         if (reportId != null) dropReviews(reportId, listOf(review))
     }
 
@@ -2125,7 +2509,7 @@ class SyncEngine(
      * of its sync compares with what the playlist holds, so nothing is added twice.
      */
     suspend fun fixEverywhere(item: ToFix.Item, chosen: Track): ToFix.Outcome {
-        val places = ToFix.settle(store, item, chosen.id)
+        val places = ToFix.settle(store, item, chosen.id, chosen = chosen)
         return applied(places) { job, dst, targetId, place ->
             if (place.chosen?.id == chosen.id) return@applied
             // The old match leaves the playlist only when no other source track is matched to it (as in ignoreEverywhere).
@@ -2158,7 +2542,8 @@ class SyncEngine(
             val job = store.job(place.jobId) ?: continue
             try {
                 val (_, dst) = providers(job)
-                val targetId = job.target.playlistId ?: throw ProviderException("No target playlist")
+                // A stars-only sync has no playlist: the saved match gives its song the stars at its next run.
+                val targetId = job.target.playlistId ?: if (job.starsOnly) continue else throw ProviderException("No target playlist")
                 if (!seen.add(dst.id + "|" + targetId)) continue
                 write(job, dst, targetId, place)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -2403,10 +2788,10 @@ class SyncEngine(
      */
     suspend fun resolveManually(job: SyncJob, reportId: String, sourceTrack: Track, chosen: Track) {
         val (src, dst) = providers(job)
-        val targetId = job.target.playlistId ?: throw ProviderException("No target playlist")
-        dst.addTracks(env, targetId, listOf(chosen))
+        val targetId = job.target.playlistId ?: if (job.starsOnly) null else throw ProviderException("No target playlist")
+        if (targetId != null) dst.addTracks(env, targetId, listOf(chosen)) else starsNow(job, dst, sourceTrack, chosen)
         store.putMatches(mapOf(FileStore.cacheKey(src.id, sourceTrack.id, side(dst.id, job)) to chosen.id))
-        decided(src.id, side(dst.id, job), mapOf(sourceTrack.id to ReviewDecision(DecisionKind.MATCH, chosen.id, System.currentTimeMillis())))
+        decided(src.id, side(dst.id, job), mapOf(sourceTrack.id to ReviewDecision(DecisionKind.MATCH, chosen.id, System.currentTimeMillis(), Named.of(sourceTrack), Named.of(chosen))))
         dropUnmatched(reportId, sourceTrack)
     }
 
@@ -2449,3 +2834,10 @@ class SyncEngine(
 
     private fun dropUnmatched(reportId: String, track: Track) = dropUnmatched(reportId, listOf(track))
 }
+
+/**
+ * [t] with the stars iTunes derived for it ([Track.computedRating]) as its own, when [job] copies
+ * those too ([SyncJob.copyComputedRatings], #80) and nobody rated it by hand.
+ */
+internal fun withComputedRating(job: SyncJob, t: Track): Track =
+    if (job.copyComputedRatings && t.rating <= 0 && t.computedRating > 0) t.copy(rating = t.computedRating) else t

@@ -63,7 +63,7 @@ internal fun Web.interruptedCard(m: RunMarks.Mark, back: String = "/tools"): Str
 /** Dismiss on an interruption's card: the note goes, nothing is run. */
 internal fun Web.interruptedDismiss(r: Web.Req) {
     if (r.method == "POST") env.marks.end(r.form["kind"].orEmpty(), r.form["id"].orEmpty())
-    redirect(r.ex, r.form["back"]?.takeIf { it.startsWith("/") && !it.startsWith("//") } ?: "/tools")
+    redirect(r.ex, r.form["back"]?.takeIf { MultiUser.safeNext(it) == it } ?: "/tools")
 }
 
 /**
@@ -136,6 +136,8 @@ private fun Web.backupTool(r: Web.Req) {
         body.append("</div>")
     }
     body.append("</div>")
+    val copies = com.xlollx.songport.sync.DestinationCopies.list(env)
+    body.append("""<h2>${h(env.text("dest_copies_section"))}</h2><div class="card"><p class="muted">${h(env.text("dest_copies_desc", com.xlollx.songport.sync.DestinationCopies.BIG_CHANGES))}</p><p><a href="/tools/copies">${h(env.text("dest_copies_section"))} (${copies.size})</a></p></div>""")
     val schedules = BACKUP_SCHEDULES.joinToString("") { s -> """<option value="${s.name}"${if (s == settings.backupSchedule) " selected" else ""}>${scheduleLabel(s)}</option>""" }
     body.append(
         """<h2>Automatically</h2><form method="post" action="/tools/backup" class="card"><input type="hidden" name="action" value="settings">
