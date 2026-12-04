@@ -1,5 +1,25 @@
 [
  {
+  "id": "v2.3.1",
+  "kind": "app",
+  "version": "2.3.1",
+  "date": "2026-12-04",
+  "notes": {
+   "en": "Trackhop 2.3.1. The What's new screen now shows 2.3, with the new look and icon, and small fixes.",
+   "it": "Trackhop 2.3.1. La schermata Novità ora mostra la 2.3, con il nuovo aspetto e la nuova icona, e piccole correzioni.",
+   "es": "Trackhop 2.3.1. La pantalla de Novedades ahora muestra la 2.3, con el nuevo aspecto e icono, y pequeñas correcciones.",
+   "pt": "Trackhop 2.3.1. A tela Novidades agora mostra a 2.3, com o novo visual e ícone, e pequenas correções.",
+   "fr": "Trackhop 2.3.1. L’écran Nouveautés affiche maintenant la 2.3, avec le nouveau style et la nouvelle icône, et de petites corrections.",
+   "de": "Trackhop 2.3.1. Der Bildschirm „Neuigkeiten“ zeigt jetzt 2.3, mit neuem Look und Symbol, dazu kleine Korrekturen.",
+   "pl": "Trackhop 2.3.1. Ekran „Co nowego” pokazuje teraz wersję 2.3, z nowym wyglądem i ikoną, oraz drobne poprawki.",
+   "ru": "Trackhop 2.3.1. Экран «Что нового» теперь показывает 2.3, с новым стилем и иконкой, и небольшие исправления.",
+   "tr": "Trackhop 2.3.1. Yenilikler ekranı artık 2.3’ü gösteriyor; yeni görünüm ve simge ile birlikte küçük düzeltmeler de var.",
+   "ja": "Trackhop 2.3.1。「新機能」画面に2.3が表示されるようになり、新しい外観とアイコンも反映されました。細かな修正も含みます。",
+   "ko": "Trackhop 2.3.1. '새로운 기능' 화면에 2.3이 표시되고 새 스타일과 아이콘이 반영됩니다. 작은 수정도 포함됩니다.",
+   "zh": "Trackhop 2.3.1。“新功能”页面现在显示 2.3，包含新的外观和图标，以及一些小修复。"
+  }
+ },
+ {
   "id": "v2.3.0",
   "kind": "app",
   "version": "2.3.0",
