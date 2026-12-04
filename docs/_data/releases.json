@@ -1,5 +1,14 @@
 [
  {
+  "id": "server-v2.3.0",
+  "kind": "server",
+  "version": "2.3.0",
+  "date": "2026-12-04",
+  "notes": {
+   "en": "- **Tunefind** (unofficial): the songs of a TV episode, season, film or game from its Tunefind link, with Tunefind's store links as exact matches where the destination is Spotify, Apple Music and the like; with your cookies (alpha), the songs you favourited and the new songs of titles you follow, read only."
+  }
+ },
+ {
   "id": "v2.2.7",
   "kind": "app",
   "version": "2.2.7",
