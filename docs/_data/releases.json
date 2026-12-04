@@ -1,5 +1,25 @@
 [
  {
+  "id": "v2.3.2",
+  "kind": "app",
+  "version": "2.3.2",
+  "date": "2026-12-04",
+  "notes": {
+   "en": "Trackhop 2.3.2. Fixes for songs not found on multi-syncs, which now open the right list, and for readability of song titles in the dark styles.",
+   "it": "Trackhop 2.3.2. Correzioni ai brani non trovati nelle multi sync, che ora aprono la lista giusta, e alla leggibilità dei titoli negli stili scuri.",
+   "es": "Trackhop 2.3.2. Correcciones de las canciones no encontradas en las multisincronizaciones, que ahora abren la lista correcta, y de la legibilidad de los títulos en los estilos oscuros.",
+   "pt": "Trackhop 2.3.2. Correções das músicas não encontradas nas multissincronizações, que agora abrem a lista certa, e da legibilidade dos títulos nos estilos escuros.",
+   "fr": "Trackhop 2.3.2. Corrections des titres introuvables dans les multi-synchros, qui ouvrent désormais la bonne liste, et de la lisibilité des titres dans les styles sombres.",
+   "de": "Trackhop 2.3.2. Korrekturen für nicht gefundene Titel bei Multi-Syncs, die jetzt die richtige Liste öffnen, und für die Lesbarkeit der Titel in den dunklen Stilen.",
+   "pl": "Trackhop 2.3.2. Poprawki dla nieznalezionych utworów w multisynchronizacjach, które teraz otwierają właściwą listę, oraz czytelności tytułów w ciemnych stylach.",
+   "ru": "Trackhop 2.3.2. Исправления для ненайденных песен в мультисинхронизациях, которые теперь открывают нужный список, и для читаемости названий в тёмных стилях.",
+   "tr": "Trackhop 2.3.2. Çoklu eşitlemelerde bulunamayan şarkılar için düzeltmeler (artık doğru listeyi açıyor) ve koyu stillerde şarkı adlarının okunabilirliği.",
+   "ja": "Trackhop 2.3.2。マルチ同期で見つからなかった曲の修正（正しいリストが開くようになりました）と、ダークスタイルでの曲名の読みやすさを改善しました。",
+   "ko": "Trackhop 2.3.2. 멀티 동기화에서 찾지 못한 곡 수정(이제 올바른 목록이 열립니다)과 다크 스타일의 곡 제목 가독성을 개선했습니다.",
+   "zh": "Trackhop 2.3.2。修复多重同步中未找到歌曲的问题（现在会打开正确的列表），并改善深色风格中歌曲标题的可读性。"
+  }
+ },
+ {
   "id": "v2.3.1",
   "kind": "app",
   "version": "2.3.1",
