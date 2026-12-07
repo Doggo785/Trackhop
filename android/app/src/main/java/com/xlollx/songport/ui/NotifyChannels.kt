@@ -215,7 +215,7 @@ private fun ChannelEditor(
     androidx.compose.runtime.SideEffect { ChannelDraft.secrets[c.id] = secrets }
     // Secrets start empty: what is saved stays unless something new is typed.
     val values: Map<String, String> = plainKeys.zip(plain).toMap() + secrets
-    fun setValue(key: String, v: String) { if (key in plainKeys) plain = plainKeys.map { if (it == key) v else values[it].orEmpty() } else secrets = secrets + (key to v) }
+    fun setValue(key: String, v: String) { if (key in plainKeys) plain = plainKeys.mapIndexed { i, k -> if (k == key) v else plain[i] } else secrets = secrets + (key to v) }
     var problem by remember { mutableStateOf<String?>(null) }
 
     /** The channel as typed, or why it cannot be saved yet (in the user's words, not Notify's English). */
